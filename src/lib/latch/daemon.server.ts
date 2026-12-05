@@ -16,6 +16,8 @@ import {
 
 const POLL_MS = 500;
 const STATE_FILE = join(process.cwd(), "data", "latch-state.json");
+const PAPER_ONLY = true;
+const STALE_MS = 5_000;
 
 type Memory = {
   settings: DeskSettings;
@@ -66,6 +68,7 @@ type Secure = {
 export type DeskSnapshot = DeskSettings & {
   armed: boolean;
   feed: FeedState;
+  serverNow: number;
   serverMs: number;
   lastTickMs: number;
   market: MarketView | null;
@@ -89,6 +92,7 @@ type Slot = {
   mem?: Memory;
   ticking?: boolean;
   tickStarted: number;
+  startedAt?: number;
 };
 
 const slot: Slot = ((globalThis as { __latch?: Slot }).__latch ??= { tickStarted: 0 });
@@ -140,6 +144,7 @@ export function snapshot(): DeskSnapshot {
     ...m.settings,
     armed: m.armed,
     feed: m.feed,
+    serverNow: Date.now(),
     serverMs: m.serverMs,
     lastTickMs: m.lastTickMs,
     market: m.market,
@@ -174,7 +179,7 @@ function pickSettings(input: Partial<DeskSettings>): DeskSettings {
     maxSpreadCents: Math.round(num(input.maxSpreadCents ?? base.maxSpreadCents, 0, 20, base.maxSpreadCents)),
     stopCents: Math.round(num(input.stopCents ?? base.stopCents, 0, 99, base.stopCents)),
     liftToMin: false,
-    mode: input.mode === "live" ? "live" : input.mode === "paper" ? "paper" : base.mode,
+    mode: "paper",
     walletMode:
       input.walletMode === "eoa" || input.walletMode === "deposit" || input.walletMode === "proxy"
         ? input.walletMode
@@ -196,12 +201,12 @@ export function updateSettings(input: Partial<DeskSettings>) {
   void persist();
 }
 
-export function updateSecret(value: string) {
+export function updateSecret(_value: string) {
   const m = mem();
-  m.secret = value.trim();
+  m.secret = "";
   m.client = null;
   m.clientKey = "";
-  m.sessionDetail = m.secret ? "Key saved on the server." : "";
+  m.sessionDetail = "Paper-only deployment. Live trading is disabled.";
   void persist();
 }
 
@@ -294,10 +299,6 @@ async function tick() {
     m.misses += 1;
     const message = err instanceof Error ? err.message : "Failed to fetch market data.";
     if (m.market && m.misses < 8) return;
-    if (m.market) {
-      m.feed = "live";
-      return;
-    }
     m.feed = "down";
     if (m.failNoted !== message) {
       m.failNoted = message;
@@ -339,12 +340,12 @@ async function consider(now: number, endMs: number) {
   }
   const phase = decision.clip === 1 ? m.clip1 : m.clip2;
   if (phase !== "idle") return;
-  if (m.settings.mode === "live" && !m.secret.trim()) {
-    noteLiveKey();
+  if (PAPER_ONLY || m.settings.mode === "paper") {
+    rememberBuy(decision.clip, decision.side, decision.usd, decision.ask, decision.usd / decision.ask);
     return;
   }
-  if (m.settings.mode === "paper") {
-    rememberBuy(decision.clip, decision.side, decision.usd, decision.ask, decision.usd / decision.ask);
+  if (!m.secret.trim()) {
+    noteLiveKey();
     return;
   }
   await liveBuy(decision.clip, decision.side, decision.usd, decision.ask, decision.maxPrice);
@@ -429,6 +430,7 @@ function noteLiveKey() {
 }
 
 async function liveBuy(clip: 1 | 2, side: Side, usd: number, ask: number, maxPrice: number) {
+  if (PAPER_ONLY) return;
   const m = mem();
   const asset = side === "yes" ? m.tokens?.up : m.tokens?.down;
   if (!asset) return;
@@ -495,6 +497,7 @@ async function liveBuy(clip: 1 | 2, side: Side, usd: number, ask: number, maxPri
 }
 
 async function liveSell(side: Side, shares: number, price: number): Promise<boolean> {
+  if (PAPER_ONLY) return false;
   const m = mem();
   const asset = side === "yes" ? m.tokens?.up : m.tokens?.down;
   if (!asset || !(shares > 0)) return false;
@@ -534,6 +537,7 @@ async function liveSell(side: Side, shares: number, price: number): Promise<bool
 }
 
 async function ensureClient(): Promise<Secure> {
+  if (PAPER_ONLY) throw new Error("Live trading is disabled on this deployment.");
   const m = mem();
   const stamp = `${m.secret}:${m.settings.walletMode}:${m.settings.funder.trim().toLowerCase()}`;
   if (m.client && m.clientKey === stamp) return m.client;
@@ -591,11 +595,12 @@ async function persist() {
     firstUsd: m.firstUsd,
     secondUsd: m.secondUsd,
     stopped: m.stopped,
-    secret: m.secret,
+    secret: "",
     market: m.market,
     up: m.up,
     down: m.down,
     serverMs: m.serverMs,
+    lastTickMs: m.lastTickMs,
   };
   try {
     await mkdir(dirname(STATE_FILE), { recursive: true });
@@ -608,10 +613,11 @@ async function persist() {
 }
 
 async function restore() {
+  const m = mem();
+  let loaded = false;
   try {
-    const raw = await readFile(STATE_FILE, "utf8");
+    const raw = (await readFile(STATE_FILE, "utf8")).replace(/^\uFEFF/, "");
     const parsed = JSON.parse(raw) as Partial<Memory> & { settings?: Partial<DeskSettings> };
-    const m = mem();
     if (parsed.settings) m.settings = pickSettings(parsed.settings);
     if (typeof parsed.armed === "boolean") m.armed = parsed.armed;
     if (Array.isArray(parsed.history)) m.history = parsed.history.slice(0, 80);
@@ -624,29 +630,115 @@ async function restore() {
     if (typeof parsed.firstUsd === "number") m.firstUsd = parsed.firstUsd;
     if (typeof parsed.secondUsd === "number") m.secondUsd = parsed.secondUsd;
     if (typeof parsed.stopped === "boolean") m.stopped = parsed.stopped;
-    if (typeof parsed.secret === "string") m.secret = parsed.secret;
     if (parsed.market && typeof parsed.market === "object") m.market = parsed.market;
     if (parsed.up && typeof parsed.up === "object") m.up = parsed.up;
     if (parsed.down && typeof parsed.down === "object") m.down = parsed.down;
     if (typeof parsed.serverMs === "number") m.serverMs = parsed.serverMs;
-    if (m.market) m.feed = "live";
+    if (typeof parsed.lastTickMs === "number") m.lastTickMs = parsed.lastTickMs;
     m.history = m.history.map((trade) => ({ ...trade, exit: trade.exit ?? null }));
+    loaded = true;
   } catch {
     /* first boot uses defaults, armed */
   }
+  m.settings.mode = "paper";
+  m.secret = "";
+  m.client = null;
+  m.clientKey = "";
+  m.tokens = null;
+  m.feed = "connecting";
+  m.orderBusy = false;
+  if (loaded) {
+    m.clip1 = "idle";
+    m.clip2 = "idle";
+    m.firstSide = null;
+    m.secondSide = null;
+    m.firstUsd = null;
+    m.secondUsd = null;
+    m.stopped = false;
+    m.history = m.history.map((trade) => ({ ...trade, closed: true }));
+    tape("muted", "Paper state restored", "Restart reset open paper legs; history was closed at its last mark.");
+  }
+  await persist();
 }
 
 export function startDaemon() {
   if (slot.timer) return;
+  slot.startedAt ??= Date.now();
   slot.boot ??= restore().then(() => {
     if (slot.timer) return;
     void tick();
     slot.timer = setInterval(() => void tick(), POLL_MS);
-    console.log("[latch] daemon is running on the server");
+    console.log(`[latch] daemon is running on the server (PAPER ONLY, pid ${process.pid})`);
   });
 }
 
 export async function whenReady() {
   startDaemon();
   await slot.boot;
+}
+
+export type LatchHealth = {
+  status: "ok" | "degraded";
+  http: "ok";
+  paperOnly: boolean;
+  server: {
+    now: number;
+    startedAt: number;
+    uptimeMs: number;
+    pid: number;
+    node: string;
+  };
+  engine: {
+    running: boolean;
+    healthy: boolean;
+    mode: "paper";
+    armed: boolean;
+    feed: FeedState;
+    lastTickMs: number;
+    lastTickAgeMs: number | null;
+    stale: boolean;
+    slug: string;
+    market: MarketView | null;
+    up: Quote;
+    down: Quote;
+    historyCount: number;
+    openTrades: number;
+  };
+};
+
+export function health(): LatchHealth {
+  const m = mem();
+  const now = Date.now();
+  const lastTickAgeMs = m.lastTickMs > 0 ? now - m.lastTickMs : null;
+  const stale = lastTickAgeMs == null || lastTickAgeMs > STALE_MS;
+  const running = Boolean(slot.timer);
+  const healthy = running && m.feed === "live" && !stale && Boolean(m.market);
+  return {
+    status: healthy ? "ok" : "degraded",
+    http: "ok",
+    paperOnly: PAPER_ONLY,
+    server: {
+      now,
+      startedAt: slot.startedAt ?? 0,
+      uptimeMs: slot.startedAt ? now - slot.startedAt : 0,
+      pid: process.pid,
+      node: process.version,
+    },
+    engine: {
+      running,
+      healthy,
+      mode: "paper",
+      armed: m.armed,
+      feed: m.feed,
+      lastTickMs: m.lastTickMs,
+      lastTickAgeMs,
+      stale,
+      slug: m.slug,
+      market: m.market,
+      up: m.up,
+      down: m.down,
+      historyCount: m.history.length,
+      openTrades: m.history.filter((trade) => !trade.closed && trade.exit == null).length,
+    },
+  };
 }

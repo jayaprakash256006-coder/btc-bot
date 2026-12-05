@@ -1,0 +1,15 @@
+node_modules/
+.vercel/
+.output/
+.nitro/
+.env
+.env.*
+!.env.example
+data/latch-state.json
+data/*.tmp
+screenshots/
+attachments/
+.playwright-mcp/
+*.log
+.grok/preview.log
+.grok/status

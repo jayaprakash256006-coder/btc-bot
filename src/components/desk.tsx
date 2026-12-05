@@ -47,7 +47,11 @@ export function Desk() {
                 armed: local.armed,
               }
             : {}),
-          clockOffset: snap.serverMs ? snap.serverMs - Date.now() : local.clockOffset,
+          clockOffset: snap.serverNow
+            ? snap.serverNow - Date.now()
+            : snap.serverMs
+              ? snap.serverMs - Date.now()
+              : local.clockOffset,
           hydrated: true,
         });
       } catch {
@@ -89,14 +93,20 @@ export function Desk() {
   }, 0);
   const secondUsd = Math.round((desk.firstUsd ?? desk.stake) * desk.multiplier * 100) / 100;
 
-  const feedLabel = !desk.market
-    ? desk.feed === "down"
+  const feedStale = Boolean(synced && desk.lastTickMs && synced - desk.lastTickMs > 5_000);
+  const feedLabel =
+    desk.feed === "down"
       ? "Feed down"
-      : "Connecting"
-    : "Book live";
+      : !desk.market
+        ? "Connecting"
+        : feedStale
+          ? "Feed stale"
+          : "Book live";
 
   const sessionLine = useMemo(() => {
-    if (desk.mode === "paper") return "Paper runs on the server. Closing this tab does not stop it.";
+    if (desk.mode === "paper") {
+      return "Paper runs on the server; live trading is disabled on this deployment. Closing this tab does not stop it.";
+    }
     if (!desk.keySet) return "Live needs the key saved here. Orders still go out after you close the tab.";
     return desk.sessionDetail || "Live is ready on the server.";
   }, [desk.mode, desk.keySet, desk.sessionDetail]);
@@ -114,8 +124,9 @@ export function Desk() {
             Bitcoin, last two minutes
           </h1>
           <p className="mt-2 max-w-xl text-sm leading-relaxed text-muted">
-            Armed paper keeps trading on Grok’s server. Switching tabs, closing this page, or
-            shutting the laptop does not stop it.
+            Armed paper keeps trading on the server. This deployment is paper-only: live orders are
+            disabled in the backend. Switching tabs, closing this page, or shutting the laptop does
+            not stop the loop while the instance is awake.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -128,7 +139,7 @@ export function Desk() {
             </TabButton>
           </div>
           <div className="flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-2">
-            <Radio className={desk.feed === "live" ? "size-4 text-lime" : "size-4 text-muted"} />
+            <Radio className={!feedStale && desk.feed === "live" ? "size-4 text-lime" : "size-4 text-muted"} />
             <span className="font-mono text-xs">{feedLabel}</span>
           </div>
         </div>
@@ -154,25 +165,27 @@ export function Desk() {
 
               <div className="mt-4 h-2 overflow-hidden rounded-full bg-raised">
                 <div
-                  className={inWindow ? "h-full bg-lime" : "h-full bg-muted"}
+                  className={inWindow && !feedStale ? "h-full bg-lime" : "h-full bg-muted"}
                   style={{ width: progressWidth(desk.market?.startMs ?? 0, endMs, synced) }}
                 />
               </div>
               <p className="mt-2 font-mono text-xs text-muted">
-                {inWindow
-                  ? "Trade window is open."
-                  : armsIn
-                    ? `Arms in ${formatRemain(armsIn)}.`
-                    : desk.market
-                      ? "Rolling into the next window."
-                      : "Syncing the clock with Polymarket."}
+                {feedStale
+                  ? "Feed down — waiting for the next Polymarket quote."
+                  : inWindow
+                    ? "Trade window is open."
+                    : armsIn
+                      ? `Arms in ${formatRemain(armsIn)}.`
+                      : desk.market
+                        ? "Rolling into the next window."
+                        : "Syncing the clock with Polymarket."}
               </p>
 
               <div className="mt-5 grid gap-3 sm:grid-cols-2">
                 <PriceTile
                   kicker="Up · YES"
                   quote={desk.up}
-                  hot={(upFirst || upSecond) && inWindow}
+                  hot={(upFirst || upSecond) && inWindow && !feedStale}
                   tone="up"
                   note={sideNote("yes", upFirst, upSecond, desk.yesCents, desk.noCents, opposite)}
                   spread={spreadCents(desk.up)}
@@ -181,7 +194,7 @@ export function Desk() {
                 <PriceTile
                   kicker="Down · NO"
                   quote={desk.down}
-                  hot={(downFirst || downSecond) && inWindow}
+                  hot={(downFirst || downSecond) && inWindow && !feedStale}
                   tone="down"
                   note={sideNote("no", downFirst, downSecond, desk.yesCents, desk.noCents, opposite)}
                   spread={spreadCents(desk.down)}
@@ -339,10 +352,14 @@ export function Desk() {
                 <ModeButton active={desk.mode === "paper"} onClick={() => setMode("paper")}>
                   Paper
                 </ModeButton>
-                <ModeButton active={desk.mode === "live"} onClick={() => setMode("live")}>
-                  Live
+                <ModeButton active={false} disabled onClick={() => {}}>
+                  Live off
                 </ModeButton>
               </div>
+              <p className="text-xs leading-relaxed text-muted">
+                Live trading is disabled by the server on this deployment. Paper mode cannot be
+                switched off.
+              </p>
 
               {desk.mode === "live" ? (
                 <div className="flex flex-col gap-3 rounded-xl border border-line p-3">
@@ -449,9 +466,9 @@ export function Desk() {
                 {desk.tape.map((row) => (
                   <li key={row.id} className="grid gap-1 px-4 py-3 sm:grid-cols-[8.5rem_1fr_auto] sm:items-baseline">
                     <time className="font-mono text-xs text-muted">{formatClock(row.at)}</time>
-                    <div>
+                    <div className="min-w-0">
                       <p className={toneClass(row.tone)}>{row.title}</p>
-                      <p className="text-sm leading-relaxed text-muted">{row.detail}</p>
+                      <p className="break-words text-sm leading-relaxed text-muted">{row.detail}</p>
                     </div>
                     <p className="font-mono text-xs text-fg">{row.ms != null ? `${row.ms} ms` : ""}</p>
                   </li>
@@ -661,15 +678,28 @@ function Field({ label, hint, children }: { label: string; hint: string; childre
   );
 }
 
-function ModeButton({ active, children, onClick }: { active: boolean; children: ReactNode; onClick: () => void }) {
+function ModeButton({
+  active,
+  disabled = false,
+  children,
+  onClick,
+}: {
+  active: boolean;
+  disabled?: boolean;
+  children: ReactNode;
+  onClick: () => void;
+}) {
   return (
     <button
       type="button"
       className={
-        active
-          ? "h-11 rounded-xl bg-fg font-medium text-bg"
-          : "h-11 rounded-xl border border-line bg-bg font-medium text-fg"
+        disabled
+          ? "h-11 cursor-not-allowed rounded-xl border border-line bg-bg font-medium text-muted opacity-60"
+          : active
+            ? "h-11 rounded-xl bg-fg font-medium text-bg"
+            : "h-11 rounded-xl border border-line bg-bg font-medium text-fg"
       }
+      disabled={disabled}
       onClick={onClick}
     >
       {children}
