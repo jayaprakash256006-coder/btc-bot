@@ -281,7 +281,9 @@ function logRetry(url: string, reason: string, attempt: number, delay: number) {
   const now = Date.now();
   if (now - lastRetryLogAt < 5_000) return;
   lastRetryLogAt = now;
-  console.warn(`[latch] Polymarket retry ${attempt}/3 in ${delay}ms (${pathOf(url)}): ${reason}`);
+  console.warn(
+    `[latch] ${new Date().toISOString()} Polymarket retry ${attempt}/3 in ${delay}ms (${pathOf(url)}): ${reason}`,
+  );
 }
 
 function pathOf(url: string): string {

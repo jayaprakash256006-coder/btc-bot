@@ -7,8 +7,9 @@ export const Route = createFileRoute("/health")({
     handlers: {
       GET: async () => {
         const daemon = await import("@/lib/latch/daemon.server");
-        daemon.noteHealthCheck("/health");
-        return Response.json(daemon.health(), { headers });
+        await daemon.whenReady();
+        const report = daemon.noteHealthCheck("/health");
+        return Response.json(report, { status: report.httpStatus, headers });
       },
     },
   },

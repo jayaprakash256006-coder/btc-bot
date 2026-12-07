@@ -19,6 +19,20 @@ const POLL_MS = 500;
 const STATE_FILE = join(process.cwd(), "data", "latch-state.json");
 const PAPER_ONLY = true;
 const STALE_MS = 5_000;
+const CYCLE_GRACE_MS = 30_000;
+
+function stamp() {
+  return new Date().toISOString();
+}
+
+function logInfo(message: string) {
+  console.log(`[latch] ${stamp()} ${message}`);
+}
+
+function logError(message: string, err?: unknown) {
+  const detail = err instanceof Error ? err.message : err === undefined ? "" : String(err);
+  console.error(`[latch] ${stamp()} ${message}${detail ? `: ${detail}` : ""}`);
+}
 
 type Memory = {
   settings: DeskSettings;
@@ -56,6 +70,11 @@ type Memory = {
   consecutiveFailures: number;
   healthChecks: number;
   lastHealthCheckAt: number;
+  lastShutdownReason: string;
+  lastShutdownAt: number;
+  lastSavedAt: number;
+  saveCount: number;
+  lastSaveError: string;
 };
 
 type OrderResponse = {
@@ -101,6 +120,10 @@ type Slot = {
   ticking?: boolean;
   tickStarted: number;
   startedAt?: number;
+  restored?: boolean;
+  shuttingDown?: boolean;
+  signalsInstalled?: boolean;
+  saveChain?: Promise<void>;
 };
 
 const slot: Slot = ((globalThis as { __latch?: Slot }).__latch ??= { tickStarted: 0 });
@@ -142,6 +165,11 @@ function mem(): Memory {
     consecutiveFailures: 0,
     healthChecks: 0,
     lastHealthCheckAt: 0,
+    lastShutdownReason: "",
+    lastShutdownAt: 0,
+    lastSavedAt: 0,
+    saveCount: 0,
+    lastSaveError: "",
   };
   return slot.mem;
 }
@@ -234,7 +262,7 @@ export function updateArmed(armed: boolean) {
     armed ? "Armed on the server" : "Disarmed",
     armed ? "It keeps running if this page is closed." : "The server will not open new clips.",
   );
-  console.log(`[latch] bot state=${armed ? "active" : "idle"} (server persistent)`);
+  logInfo(`bot state=${armed ? "active" : "idle"} (server persistent)`);
   void persist();
 }
 
@@ -272,8 +300,8 @@ function resetWindow(nextSlug: string, title: string, endMs: number) {
     );
   }
   tape("muted", "New window", title);
-  console.log(
-    `[latch] strategy cycle start slug=${nextSlug} armed=${m.armed} paperOnly=${PAPER_ONLY} next=${isoAt(m.nextCycleAt)}`,
+  logInfo(
+    `strategy cycle start slug=${nextSlug} armed=${m.armed} paperOnly=${PAPER_ONLY} next=${isoAt(m.nextCycleAt)}`,
   );
 }
 
@@ -282,7 +310,7 @@ function wait(ms: number) {
 }
 
 async function tick() {
-  if (slot.ticking) return;
+  if (slot.ticking || slot.shuttingDown) return;
   slot.ticking = true;
   slot.tickStarted = Date.now();
   const m = mem();
@@ -300,9 +328,7 @@ async function tick() {
     m.failNoted = "";
     if (m.consecutiveFailures > 0) {
       if (wasDown) {
-        console.log(
-          `[latch] market feed recovered after ${m.consecutiveFailures} failed attempt(s)`,
-        );
+        logInfo(`market feed recovered after ${m.consecutiveFailures} failed attempt(s)`);
       }
       m.consecutiveFailures = 0;
       m.lastErrorMessage = "";
@@ -335,9 +361,11 @@ async function tick() {
     });
     if (m.armed && snap.serverMs < snap.window.endMs && !m.orderBusy) {
       m.orderBusy = true;
-      void consider(snap.serverMs, snap.window.endMs).finally(() => {
-        mem().orderBusy = false;
-      });
+      void consider(snap.serverMs, snap.window.endMs)
+        .catch((err) => logError("strategy tick failed", err))
+        .finally(() => {
+          mem().orderBusy = false;
+        });
     }
   } catch (err) {
     m.misses += 1;
@@ -349,10 +377,10 @@ async function tick() {
     m.feed = "down";
     if (m.failNoted !== message) {
       m.failNoted = message;
-      console.error(`[latch] market feed error (${m.consecutiveFailures}): ${message}`);
+      logError(`market feed error (${m.consecutiveFailures})`, message);
       tape("warn", "Market feed", message);
     } else if (m.consecutiveFailures % 20 === 0) {
-      console.error(`[latch] market feed still down (${m.consecutiveFailures}): ${message}`);
+      logError(`market feed still down (${m.consecutiveFailures})`, message);
     }
   } finally {
     slot.ticking = false;
@@ -360,6 +388,7 @@ async function tick() {
 }
 
 async function consider(now: number, endMs: number) {
+  if (slot.shuttingDown) return;
   const m = mem();
   if (!m.market) return;
   if (await tryStop()) return;
@@ -385,6 +414,9 @@ async function consider(now: number, endMs: number) {
   if (decision.kind === "skip") {
     if (m.skipNoted[decision.clip] === decision.reason) return;
     m.skipNoted[decision.clip] = decision.reason;
+    logInfo(
+      `trade ${decision.clip} skipped slug=${m.slug} reason=${decision.reason} paperOnly=${PAPER_ONLY}`,
+    );
     tape("warn", decision.clip === 1 ? "Trade 1 skipped" : "Trade 2 skipped", decision.reason);
     return;
   }
@@ -439,7 +471,7 @@ function closeFirst(price: number) {
       ? { ...trade, exit: price, mark: price }
       : trade,
   );
-  console.log(`[latch] stop closed trade 1 slug=${m.slug} price=${price.toFixed(4)}`);
+  logInfo(`stop closed trade 1 slug=${m.slug} price=${price.toFixed(4)}`);
   tape(
     "hot",
     "Stop closed trade 1",
@@ -481,8 +513,8 @@ function rememberBuy(clip: 1 | 2, side: Side, usd: number, ask: number, shares: 
     },
     ...m.history,
   ].slice(0, 80);
-  console.log(
-    `[latch] ${m.settings.mode} buy clip=${clip} side=${side} usd=${usd.toFixed(2)} ask=${ask.toFixed(4)} slug=${m.market.slug}`,
+  logInfo(
+    `${m.settings.mode} buy clip=${clip} side=${side} usd=${usd.toFixed(2)} ask=${ask.toFixed(4)} slug=${m.market.slug}`,
   );
   const title =
     m.settings.mode === "paper"
@@ -658,10 +690,10 @@ function shortAddr(addr: string): string {
   return addr.length > 10 ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : addr;
 }
 
-async function persist() {
+function persist(): Promise<void> {
   const m = mem();
   const payload = {
-    version: 1,
+    version: 2,
     settings: m.settings,
     armed: m.armed,
     history: m.history,
@@ -682,15 +714,25 @@ async function persist() {
     lastTickMs: m.lastTickMs,
     lastCycleAt: m.lastCycleAt,
     nextCycleAt: m.nextCycleAt,
+    lastShutdownReason: slot.shuttingDown ? m.lastShutdownReason : "",
+    lastShutdownAt: slot.shuttingDown ? m.lastShutdownAt : 0,
   };
-  try {
-    await mkdir(dirname(STATE_FILE), { recursive: true });
-    const tmp = `${STATE_FILE}.tmp`;
-    await writeFile(tmp, JSON.stringify(payload));
-    await rename(tmp, STATE_FILE);
-  } catch (err) {
-    console.error("[latch] could not save state", err);
-  }
+  const run = async () => {
+    try {
+      await mkdir(dirname(STATE_FILE), { recursive: true });
+      const tmp = `${STATE_FILE}.tmp`;
+      await writeFile(tmp, JSON.stringify(payload));
+      await rename(tmp, STATE_FILE);
+      m.lastSavedAt = Date.now();
+      m.saveCount += 1;
+      m.lastSaveError = "";
+    } catch (err) {
+      m.lastSaveError = err instanceof Error ? err.message : "Could not save state.";
+      logError("could not save state", err);
+    }
+  };
+  slot.saveChain = (slot.saveChain ?? Promise.resolve()).catch(() => undefined).then(run);
+  return slot.saveChain;
 }
 
 async function restore() {
@@ -720,6 +762,10 @@ async function restore() {
     if (typeof parsed.lastTickMs === "number") m.lastTickMs = parsed.lastTickMs;
     if (typeof parsed.lastCycleAt === "number") m.lastCycleAt = parsed.lastCycleAt;
     if (typeof parsed.nextCycleAt === "number") m.nextCycleAt = parsed.nextCycleAt;
+    if (typeof parsed.lastShutdownReason === "string") {
+      m.lastShutdownReason = parsed.lastShutdownReason.slice(0, 40);
+    }
+    if (typeof parsed.lastShutdownAt === "number") m.lastShutdownAt = parsed.lastShutdownAt;
     m.history = m.history.map((trade) => ({ ...trade, exit: trade.exit ?? null }));
     loaded = true;
   } catch {
@@ -749,27 +795,74 @@ async function restore() {
       "Paper state restored",
       "Restart reset open paper legs; history was closed at its last mark.",
     );
+    logInfo(
+      `state restored history=${m.history.length} armed=${m.armed} previousShutdown=${m.lastShutdownReason || "unknown"} at=${isoAt(m.lastShutdownAt) ?? "unknown"}`,
+    );
+  } else {
+    logInfo("state initialized with defaults (paper only, armed)");
   }
+  slot.restored = true;
   await persist();
 }
 
+function installSignalHandlers() {
+  if (slot.signalsInstalled) return;
+  slot.signalsInstalled = true;
+  const shutdown = (signal: "SIGTERM" | "SIGINT") => {
+    if (slot.shuttingDown) return;
+    slot.shuttingDown = true;
+    if (slot.timer) clearInterval(slot.timer);
+    slot.timer = undefined;
+    const m = slot.mem;
+    if (m) {
+      m.lastShutdownReason = signal;
+      m.lastShutdownAt = Date.now();
+    }
+    logInfo(
+      `shutdown requested signal=${signal} state=${m?.armed ? "active" : "idle"} restored=${Boolean(slot.restored)}`,
+    );
+    if (!slot.restored) {
+      logInfo("shutdown before state restore; nothing to save");
+      process.exit(0);
+    }
+    const force = setTimeout(() => {
+      logError("shutdown save timed out; exiting");
+      process.exit(1);
+    }, 5_000);
+    force.unref();
+    void persist().finally(() => {
+      clearTimeout(force);
+      logInfo(`shutdown complete signal=${signal}`);
+      process.exit(0);
+    });
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+}
+
 export function startDaemon() {
+  installSignalHandlers();
   if (slot.timer) return;
   slot.startedAt ??= Date.now();
-  slot.boot ??= restore().then(() => {
-    if (slot.timer) return;
-    const m = mem();
-    const now = Date.now();
-    if (!(m.nextCycleAt > now) || m.nextCycleAt > now + STRATEGY_CYCLE_MS) {
-      m.nextCycleAt = m.market && m.market.endMs > now ? m.market.endMs : nextCycleBoundary(now);
-    }
-    if (!m.lastCycleAt || m.lastCycleAt < now - STRATEGY_CYCLE_MS) m.lastCycleAt = now;
-    void tick();
-    slot.timer = setInterval(() => void tick(), POLL_MS);
-    console.log(
-      `[latch] daemon is running on the server (PAPER ONLY, pid ${process.pid}) state=${m.armed ? "active" : "idle"} next=${isoAt(m.nextCycleAt)}`,
-    );
-  });
+  slot.boot ??= restore()
+    .then(() => {
+      if (slot.timer || slot.shuttingDown) return;
+      const m = mem();
+      const now = Date.now();
+      if (!(m.nextCycleAt > now) || m.nextCycleAt > now + STRATEGY_CYCLE_MS) {
+        m.nextCycleAt = m.market && m.market.endMs > now ? m.market.endMs : nextCycleBoundary(now);
+      }
+      if (!m.lastCycleAt || m.lastCycleAt < now - STRATEGY_CYCLE_MS) m.lastCycleAt = now;
+      void tick();
+      slot.timer = setInterval(() => void tick(), POLL_MS);
+      logInfo(
+        `daemon running (PAPER ONLY, pid ${process.pid}) state=${m.armed ? "active" : "idle"} next=${isoAt(m.nextCycleAt)} persistence=ephemeral-file`,
+      );
+    })
+    .catch((err) => {
+      slot.boot = undefined;
+      logError("daemon failed to start", err);
+    });
 }
 
 export async function whenReady() {
@@ -779,7 +872,9 @@ export async function whenReady() {
 
 export type LatchHealth = {
   status: "ok" | "degraded";
-  http: "ok";
+  http: "ok" | "unavailable";
+  httpStatus: 200 | 503;
+  ready: boolean;
   paperOnly: boolean;
   active: boolean;
   state: "active" | "idle" | "stopped";
@@ -792,6 +887,8 @@ export type LatchHealth = {
     pollMs: number;
     lastCycleAt: number;
     nextCycleAt: number;
+    lastCycleAgeMs: number | null;
+    cycleOverdue: boolean;
     lastPollAt: number;
     lastPollAgeMs: number | null;
   };
@@ -801,6 +898,20 @@ export type LatchHealth = {
     uptimeMs: number;
     pid: number;
     node: string;
+  };
+  restart: {
+    reason: string | null;
+    at: number | null;
+    atIso: string | null;
+  };
+  persistence: {
+    backend: "ephemeral-json-file";
+    durable: false;
+    path: string;
+    lastSavedAt: number | null;
+    lastSavedAtIso: string | null;
+    saveCount: number;
+    lastError: string | null;
   };
   engine: {
     running: boolean;
@@ -829,9 +940,11 @@ export function health(): LatchHealth {
   const m = mem();
   const now = Date.now();
   const lastTickAgeMs = m.lastTickMs > 0 ? now - m.lastTickMs : null;
+  const lastCycleAgeMs = m.lastCycleAt > 0 ? now - m.lastCycleAt : null;
   const stale = lastTickAgeMs == null || lastTickAgeMs > STALE_MS;
   const running = Boolean(slot.timer);
-  const healthy = running && m.feed === "live" && !stale && Boolean(m.market);
+  const cycleOverdue = m.nextCycleAt > 0 && m.nextCycleAt + CYCLE_GRACE_MS < now;
+  const healthy = running && m.feed === "live" && !stale && Boolean(m.market) && !cycleOverdue;
   const state = !running ? "stopped" : m.armed ? "active" : "idle";
   const lastExecutionAt = m.lastCycleAt || m.lastTickMs || slot.startedAt || now;
   let nextExecutionAt = m.nextCycleAt;
@@ -840,7 +953,9 @@ export function health(): LatchHealth {
   }
   return {
     status: healthy ? "ok" : "degraded",
-    http: "ok",
+    http: running ? "ok" : "unavailable",
+    httpStatus: running ? 200 : 503,
+    ready: running,
     paperOnly: PAPER_ONLY,
     active: running && m.armed,
     state,
@@ -853,6 +968,8 @@ export function health(): LatchHealth {
       pollMs: POLL_MS,
       lastCycleAt: m.lastCycleAt,
       nextCycleAt: nextExecutionAt,
+      lastCycleAgeMs,
+      cycleOverdue,
       lastPollAt: m.lastTickMs,
       lastPollAgeMs: lastTickAgeMs,
     },
@@ -862,6 +979,20 @@ export function health(): LatchHealth {
       uptimeMs: slot.startedAt ? now - slot.startedAt : 0,
       pid: process.pid,
       node: process.version,
+    },
+    restart: {
+      reason: m.lastShutdownReason || null,
+      at: m.lastShutdownAt || null,
+      atIso: isoAt(m.lastShutdownAt),
+    },
+    persistence: {
+      backend: "ephemeral-json-file",
+      durable: false,
+      path: "data/latch-state.json",
+      lastSavedAt: m.lastSavedAt || null,
+      lastSavedAtIso: isoAt(m.lastSavedAt),
+      saveCount: m.saveCount,
+      lastError: m.lastSaveError || null,
     },
     engine: {
       running,
@@ -887,12 +1018,13 @@ export function health(): LatchHealth {
   };
 }
 
-export function noteHealthCheck(source: string) {
+export function noteHealthCheck(source: string): LatchHealth {
   const m = mem();
   m.healthChecks += 1;
   m.lastHealthCheckAt = Date.now();
   const report = health();
-  console.log(
-    `[latch] health check ok source=${source} http=200 state=${report.state} feed=${report.engine.feed} running=${report.engine.running} last=${report.lastExecutionAtIso} next=${report.nextExecutionAtIso}`,
+  logInfo(
+    `health check source=${source} http=${report.httpStatus} status=${report.status} state=${report.state} feed=${report.engine.feed} running=${report.engine.running} last=${report.lastExecutionAtIso} next=${report.nextExecutionAtIso}`,
   );
+  return report;
 }

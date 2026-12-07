@@ -161,7 +161,7 @@ async function bootLatch(server: { ssrLoadModule: (id: string) => Promise<unknow
     };
     mod.startDaemon?.();
   } catch (err) {
-    console.error("[latch] daemon failed to start", err);
+    console.error(`[latch] ${new Date().toISOString()} daemon failed to start`, err);
   }
 }
 
