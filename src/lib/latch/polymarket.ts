@@ -93,14 +93,18 @@ async function fetchWindow(slug: string, startSec: number): Promise<WindowInfo> 
   const market = await findMarket(slug);
   const outcomes = parseList(market.outcomes);
   const ids = parseList(market.clobTokenIds);
-  const upIndex = Math.max(0, outcomes.findIndex((o) => /up|yes/i.test(o)));
+  const upIndex = Math.max(
+    0,
+    outcomes.findIndex((o) => /up|yes/i.test(o)),
+  );
   const downIndex = outcomes.findIndex((o) => /down|no/i.test(o));
   const up = ids[upIndex] ?? ids[0];
   const down = ids[downIndex >= 0 ? downIndex : 1] ?? ids[1];
   if (!up || !down) throw new Error("Missing Up/Down token ids for this window.");
 
   const event = asRecord(market.event);
-  const endMs = Date.parse(String(market.endDate || event?.endDate || "")) || (startSec + WINDOW_SEC) * 1000;
+  const endMs =
+    Date.parse(String(market.endDate || event?.endDate || "")) || (startSec + WINDOW_SEC) * 1000;
   return {
     slug,
     title: String(event?.title || market.question || "Bitcoin Up or Down"),
@@ -136,7 +140,9 @@ async function findMarket(slug: string): Promise<Record<string, unknown>> {
     errors.push(messageOf(err));
   }
 
-  throw new Error(`Could not load ${slug}. ${errors.filter(Boolean).join(" · ") || "Lookup failed."}`);
+  throw new Error(
+    `Could not load ${slug}. ${errors.filter(Boolean).join(" · ") || "Lookup failed."}`,
+  );
 }
 
 function eventFromList(listed: unknown): Record<string, unknown> | null {
@@ -239,7 +245,9 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
       if (res.status === 429 || res.status >= 500) {
         last = `Polymarket ${res.status} on ${pathOf(url)}.`;
         if (attempt < 2) {
-          await wait(300 * (attempt + 1));
+          const delay = backoffMs(attempt);
+          logRetry(url, last, attempt + 1, delay);
+          await wait(delay);
           continue;
         }
       }
@@ -248,7 +256,9 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
     } catch (err) {
       last = err instanceof Error ? err.message : last;
       if (attempt < 2 && /fetch|network|timeout|abort|429|50[234]/i.test(last)) {
-        await wait(200 * (attempt + 1));
+        const delay = backoffMs(attempt);
+        logRetry(url, last, attempt + 1, delay);
+        await wait(delay);
         continue;
       }
       throw err instanceof Error ? err : new Error(last);
@@ -259,6 +269,19 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
 
 function wait(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function backoffMs(attempt: number): number {
+  return Math.min(3_000, 300 * 2 ** attempt) + Math.floor(Math.random() * 200);
+}
+
+let lastRetryLogAt = 0;
+
+function logRetry(url: string, reason: string, attempt: number, delay: number) {
+  const now = Date.now();
+  if (now - lastRetryLogAt < 5_000) return;
+  lastRetryLogAt = now;
+  console.warn(`[latch] Polymarket retry ${attempt}/3 in ${delay}ms (${pathOf(url)}): ${reason}`);
 }
 
 function pathOf(url: string): string {

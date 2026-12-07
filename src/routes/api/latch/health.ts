@@ -5,7 +5,7 @@ export const Route = createFileRoute("/api/latch/health")({
     handlers: {
       GET: async () => {
         const daemon = await import("@/lib/latch/daemon.server");
-        await daemon.whenReady();
+        daemon.noteHealthCheck("/api/latch/health");
         return Response.json(daemon.health(), {
           headers: { "cache-control": "no-store" },
         });

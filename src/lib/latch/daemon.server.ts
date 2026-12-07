@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { loadSnapshot } from "@/lib/latch/polymarket";
+import { isoAt, nextCycleBoundary, STRATEGY_CYCLE_MS } from "@/lib/latch/schedule";
 import { decide, shouldStop, type LegPhase, type Side } from "@/lib/latch/strategy";
 import {
   defaultSettings,
@@ -48,6 +49,13 @@ type Memory = {
   clientKey: string;
   misses: number;
   orderBusy: boolean;
+  lastCycleAt: number;
+  nextCycleAt: number;
+  lastErrorMessage: string;
+  lastErrorAt: number;
+  consecutiveFailures: number;
+  healthChecks: number;
+  lastHealthCheckAt: number;
 };
 
 type OrderResponse = {
@@ -127,6 +135,13 @@ function mem(): Memory {
     clientKey: "",
     misses: 0,
     orderBusy: false,
+    lastCycleAt: 0,
+    nextCycleAt: 0,
+    lastErrorMessage: "",
+    lastErrorAt: 0,
+    consecutiveFailures: 0,
+    healthChecks: 0,
+    lastHealthCheckAt: 0,
   };
   return slot.mem;
 }
@@ -176,7 +191,9 @@ function pickSettings(input: Partial<DeskSettings>): DeskSettings {
     noCents: Math.round(num(input.noCents ?? base.noCents, 1, 99, base.noCents)),
     multiplier: num(input.multiplier ?? base.multiplier, 0.1, 20, base.multiplier),
     windowSec: Math.round(num(input.windowSec ?? base.windowSec, 5, 300, base.windowSec)),
-    maxSpreadCents: Math.round(num(input.maxSpreadCents ?? base.maxSpreadCents, 0, 20, base.maxSpreadCents)),
+    maxSpreadCents: Math.round(
+      num(input.maxSpreadCents ?? base.maxSpreadCents, 0, 20, base.maxSpreadCents),
+    ),
     stopCents: Math.round(num(input.stopCents ?? base.stopCents, 0, 99, base.stopCents)),
     liftToMin: false,
     mode: "paper",
@@ -212,7 +229,12 @@ export function updateSecret(_value: string) {
 
 export function updateArmed(armed: boolean) {
   mem().armed = armed;
-  tape(armed ? "hot" : "muted", armed ? "Armed on the server" : "Disarmed", armed ? "It keeps running if this page is closed." : "The server will not open new clips.");
+  tape(
+    armed ? "hot" : "muted",
+    armed ? "Armed on the server" : "Disarmed",
+    armed ? "It keeps running if this page is closed." : "The server will not open new clips.",
+  );
+  console.log(`[latch] bot state=${armed ? "active" : "idle"} (server persistent)`);
   void persist();
 }
 
@@ -228,10 +250,12 @@ function tape(tone: TapeItem["tone"], title: string, detail: string) {
   m.tape = [row, ...m.tape].slice(0, 40);
 }
 
-function resetWindow(nextSlug: string, title: string) {
+function resetWindow(nextSlug: string, title: string, endMs: number) {
   const m = mem();
   const previous = m.slug;
   m.slug = nextSlug;
+  m.lastCycleAt = Date.now();
+  m.nextCycleAt = endMs > m.lastCycleAt ? endMs : nextCycleBoundary(m.lastCycleAt);
   m.clip1 = "idle";
   m.clip2 = "idle";
   m.firstSide = null;
@@ -243,9 +267,14 @@ function resetWindow(nextSlug: string, title: string) {
   m.stopped = false;
   m.tokens = null;
   if (previous) {
-    m.history = m.history.map((trade) => (trade.slug === previous ? { ...trade, closed: true } : trade));
+    m.history = m.history.map((trade) =>
+      trade.slug === previous ? { ...trade, closed: true } : trade,
+    );
   }
   tape("muted", "New window", title);
+  console.log(
+    `[latch] strategy cycle start slug=${nextSlug} armed=${m.armed} paperOnly=${PAPER_ONLY} next=${isoAt(m.nextCycleAt)}`,
+  );
 }
 
 function wait(ms: number) {
@@ -253,11 +282,12 @@ function wait(ms: number) {
 }
 
 async function tick() {
-  if (slot.ticking && Date.now() - (slot.tickStarted || 0) < 10_000) return;
+  if (slot.ticking) return;
   slot.ticking = true;
   slot.tickStarted = Date.now();
   const m = mem();
   try {
+    const wasDown = m.feed === "down";
     const snap = await Promise.race([
       loadSnapshot(),
       wait(8_000).then(() => {
@@ -268,6 +298,16 @@ async function tick() {
     m.lastTickMs = Date.now();
     m.feed = "live";
     m.failNoted = "";
+    if (m.consecutiveFailures > 0) {
+      if (wasDown) {
+        console.log(
+          `[latch] market feed recovered after ${m.consecutiveFailures} failed attempt(s)`,
+        );
+      }
+      m.consecutiveFailures = 0;
+      m.lastErrorMessage = "";
+      m.lastErrorAt = 0;
+    }
     m.up = snap.up;
     m.down = snap.down;
     m.market = {
@@ -279,7 +319,11 @@ async function tick() {
       tick: snap.window.tick,
       accepting: snap.window.accepting,
     };
-    if (snap.window.slug !== m.slug) resetWindow(snap.window.slug, snap.window.title);
+    if (snap.window.slug !== m.slug)
+      resetWindow(snap.window.slug, snap.window.title, snap.window.endMs);
+    if (m.nextCycleAt <= Date.now())
+      m.nextCycleAt =
+        snap.window.endMs > Date.now() ? snap.window.endMs : nextCycleBoundary(Date.now());
     m.tokens = { up: snap.window.up, down: snap.window.down };
     m.misses = 0;
     m.feed = "live";
@@ -297,12 +341,18 @@ async function tick() {
     }
   } catch (err) {
     m.misses += 1;
+    m.consecutiveFailures += 1;
+    m.lastErrorAt = Date.now();
     const message = err instanceof Error ? err.message : "Failed to fetch market data.";
+    m.lastErrorMessage = message;
     if (m.market && m.misses < 8) return;
     m.feed = "down";
     if (m.failNoted !== message) {
       m.failNoted = message;
+      console.error(`[latch] market feed error (${m.consecutiveFailures}): ${message}`);
       tape("warn", "Market feed", message);
+    } else if (m.consecutiveFailures % 20 === 0) {
+      console.error(`[latch] market feed still down (${m.consecutiveFailures}): ${message}`);
     }
   } finally {
     slot.ticking = false;
@@ -341,7 +391,13 @@ async function consider(now: number, endMs: number) {
   const phase = decision.clip === 1 ? m.clip1 : m.clip2;
   if (phase !== "idle") return;
   if (PAPER_ONLY || m.settings.mode === "paper") {
-    rememberBuy(decision.clip, decision.side, decision.usd, decision.ask, decision.usd / decision.ask);
+    rememberBuy(
+      decision.clip,
+      decision.side,
+      decision.usd,
+      decision.ask,
+      decision.usd / decision.ask,
+    );
     return;
   }
   if (!m.secret.trim()) {
@@ -357,7 +413,9 @@ async function tryStop(): Promise<boolean> {
   const book = m.firstSide === "yes" ? m.up : m.down;
   const price = shouldStop(book, m.settings.stopCents);
   if (price == null) return false;
-  const open = m.history.find((trade) => trade.slug === m.slug && trade.clip === 1 && trade.exit == null);
+  const open = m.history.find(
+    (trade) => trade.slug === m.slug && trade.clip === 1 && trade.exit == null,
+  );
   if (!open) {
     m.stopped = true;
     return true;
@@ -377,9 +435,16 @@ function closeFirst(price: number) {
   const m = mem();
   m.stopped = true;
   m.history = m.history.map((trade) =>
-    trade.slug === m.slug && trade.clip === 1 && trade.exit == null ? { ...trade, exit: price, mark: price } : trade,
+    trade.slug === m.slug && trade.clip === 1 && trade.exit == null
+      ? { ...trade, exit: price, mark: price }
+      : trade,
   );
-  tape("hot", "Stop closed trade 1", `Sold at ${Math.round(price * 100)}¢, the price that was available.`);
+  console.log(`[latch] stop closed trade 1 slug=${m.slug} price=${price.toFixed(4)}`);
+  tape(
+    "hot",
+    "Stop closed trade 1",
+    `Sold at ${Math.round(price * 100)}A�, the price that was available.`,
+  );
   void persist();
 }
 
@@ -416,8 +481,18 @@ function rememberBuy(clip: 1 | 2, side: Side, usd: number, ask: number, shares: 
     },
     ...m.history,
   ].slice(0, 80);
-  const title = m.settings.mode === "paper" ? `Paper trade ${clip} · ${label}` : `Live trade ${clip} · ${label}`;
-  tape(side === "yes" ? "up" : "down", title, `Bought $${usd.toFixed(2)} at ${Math.round(ask * 100)}¢.`);
+  console.log(
+    `[latch] ${m.settings.mode} buy clip=${clip} side=${side} usd=${usd.toFixed(2)} ask=${ask.toFixed(4)} slug=${m.market.slug}`,
+  );
+  const title =
+    m.settings.mode === "paper"
+      ? `Paper trade ${clip} · ${label}`
+      : `Live trade ${clip} · ${label}`;
+  tape(
+    side === "yes" ? "up" : "down",
+    title,
+    `Bought $${usd.toFixed(2)} at ${Math.round(ask * 100)}¢.`,
+  );
   void persist();
 }
 
@@ -519,7 +594,11 @@ async function liveSell(side: Side, shares: number, price: number): Promise<bool
           /* already gone */
         }
       }
-      tape("warn", "Stop rested", "The sell came back live and was cancelled. Retrying at the next price.");
+      tape(
+        "warn",
+        "Stop rested",
+        "The sell came back live and was cancelled. Retrying at the next price.",
+      );
       return false;
     }
     if (response.ok && (response.status === "matched" || response.status === "delayed")) {
@@ -601,6 +680,8 @@ async function persist() {
     down: m.down,
     serverMs: m.serverMs,
     lastTickMs: m.lastTickMs,
+    lastCycleAt: m.lastCycleAt,
+    nextCycleAt: m.nextCycleAt,
   };
   try {
     await mkdir(dirname(STATE_FILE), { recursive: true });
@@ -623,8 +704,10 @@ async function restore() {
     if (Array.isArray(parsed.history)) m.history = parsed.history.slice(0, 80);
     if (Array.isArray(parsed.tape)) m.tape = parsed.tape.slice(0, 40);
     if (typeof parsed.slug === "string") m.slug = parsed.slug;
-    if (parsed.clip1 === "idle" || parsed.clip1 === "done" || parsed.clip1 === "blocked") m.clip1 = parsed.clip1;
-    if (parsed.clip2 === "idle" || parsed.clip2 === "done" || parsed.clip2 === "blocked") m.clip2 = parsed.clip2;
+    if (parsed.clip1 === "idle" || parsed.clip1 === "done" || parsed.clip1 === "blocked")
+      m.clip1 = parsed.clip1;
+    if (parsed.clip2 === "idle" || parsed.clip2 === "done" || parsed.clip2 === "blocked")
+      m.clip2 = parsed.clip2;
     if (parsed.firstSide === "yes" || parsed.firstSide === "no") m.firstSide = parsed.firstSide;
     if (parsed.secondSide === "yes" || parsed.secondSide === "no") m.secondSide = parsed.secondSide;
     if (typeof parsed.firstUsd === "number") m.firstUsd = parsed.firstUsd;
@@ -635,6 +718,8 @@ async function restore() {
     if (parsed.down && typeof parsed.down === "object") m.down = parsed.down;
     if (typeof parsed.serverMs === "number") m.serverMs = parsed.serverMs;
     if (typeof parsed.lastTickMs === "number") m.lastTickMs = parsed.lastTickMs;
+    if (typeof parsed.lastCycleAt === "number") m.lastCycleAt = parsed.lastCycleAt;
+    if (typeof parsed.nextCycleAt === "number") m.nextCycleAt = parsed.nextCycleAt;
     m.history = m.history.map((trade) => ({ ...trade, exit: trade.exit ?? null }));
     loaded = true;
   } catch {
@@ -647,6 +732,9 @@ async function restore() {
   m.tokens = null;
   m.feed = "connecting";
   m.orderBusy = false;
+  m.consecutiveFailures = 0;
+  m.lastErrorMessage = "";
+  m.lastErrorAt = 0;
   if (loaded) {
     m.clip1 = "idle";
     m.clip2 = "idle";
@@ -656,7 +744,11 @@ async function restore() {
     m.secondUsd = null;
     m.stopped = false;
     m.history = m.history.map((trade) => ({ ...trade, closed: true }));
-    tape("muted", "Paper state restored", "Restart reset open paper legs; history was closed at its last mark.");
+    tape(
+      "muted",
+      "Paper state restored",
+      "Restart reset open paper legs; history was closed at its last mark.",
+    );
   }
   await persist();
 }
@@ -666,9 +758,17 @@ export function startDaemon() {
   slot.startedAt ??= Date.now();
   slot.boot ??= restore().then(() => {
     if (slot.timer) return;
+    const m = mem();
+    const now = Date.now();
+    if (!(m.nextCycleAt > now) || m.nextCycleAt > now + STRATEGY_CYCLE_MS) {
+      m.nextCycleAt = m.market && m.market.endMs > now ? m.market.endMs : nextCycleBoundary(now);
+    }
+    if (!m.lastCycleAt || m.lastCycleAt < now - STRATEGY_CYCLE_MS) m.lastCycleAt = now;
     void tick();
     slot.timer = setInterval(() => void tick(), POLL_MS);
-    console.log(`[latch] daemon is running on the server (PAPER ONLY, pid ${process.pid})`);
+    console.log(
+      `[latch] daemon is running on the server (PAPER ONLY, pid ${process.pid}) state=${m.armed ? "active" : "idle"} next=${isoAt(m.nextCycleAt)}`,
+    );
   });
 }
 
@@ -681,6 +781,20 @@ export type LatchHealth = {
   status: "ok" | "degraded";
   http: "ok";
   paperOnly: boolean;
+  active: boolean;
+  state: "active" | "idle" | "stopped";
+  lastExecutionAt: number;
+  lastExecutionAtIso: string;
+  nextExecutionAt: number;
+  nextExecutionAtIso: string;
+  schedule: {
+    cycleMs: number;
+    pollMs: number;
+    lastCycleAt: number;
+    nextCycleAt: number;
+    lastPollAt: number;
+    lastPollAgeMs: number | null;
+  };
   server: {
     now: number;
     startedAt: number;
@@ -703,6 +817,11 @@ export type LatchHealth = {
     down: Quote;
     historyCount: number;
     openTrades: number;
+    lastError: string | null;
+    lastErrorAt: number | null;
+    consecutiveFailures: number;
+    healthChecks: number;
+    lastHealthCheckAt: number | null;
   };
 };
 
@@ -713,10 +832,30 @@ export function health(): LatchHealth {
   const stale = lastTickAgeMs == null || lastTickAgeMs > STALE_MS;
   const running = Boolean(slot.timer);
   const healthy = running && m.feed === "live" && !stale && Boolean(m.market);
+  const state = !running ? "stopped" : m.armed ? "active" : "idle";
+  const lastExecutionAt = m.lastCycleAt || m.lastTickMs || slot.startedAt || now;
+  let nextExecutionAt = m.nextCycleAt;
+  if (!(nextExecutionAt > now) || nextExecutionAt > now + STRATEGY_CYCLE_MS) {
+    nextExecutionAt = m.market && m.market.endMs > now ? m.market.endMs : nextCycleBoundary(now);
+  }
   return {
     status: healthy ? "ok" : "degraded",
     http: "ok",
     paperOnly: PAPER_ONLY,
+    active: running && m.armed,
+    state,
+    lastExecutionAt,
+    lastExecutionAtIso: isoAt(lastExecutionAt) ?? new Date(now).toISOString(),
+    nextExecutionAt,
+    nextExecutionAtIso: isoAt(nextExecutionAt) ?? new Date(now).toISOString(),
+    schedule: {
+      cycleMs: STRATEGY_CYCLE_MS,
+      pollMs: POLL_MS,
+      lastCycleAt: m.lastCycleAt,
+      nextCycleAt: nextExecutionAt,
+      lastPollAt: m.lastTickMs,
+      lastPollAgeMs: lastTickAgeMs,
+    },
     server: {
       now,
       startedAt: slot.startedAt ?? 0,
@@ -739,6 +878,21 @@ export function health(): LatchHealth {
       down: m.down,
       historyCount: m.history.length,
       openTrades: m.history.filter((trade) => !trade.closed && trade.exit == null).length,
+      lastError: m.lastErrorMessage || null,
+      lastErrorAt: m.lastErrorAt || null,
+      consecutiveFailures: m.consecutiveFailures,
+      healthChecks: m.healthChecks,
+      lastHealthCheckAt: m.lastHealthCheckAt || null,
     },
   };
+}
+
+export function noteHealthCheck(source: string) {
+  const m = mem();
+  m.healthChecks += 1;
+  m.lastHealthCheckAt = Date.now();
+  const report = health();
+  console.log(
+    `[latch] health check ok source=${source} http=200 state=${report.state} feed=${report.engine.feed} running=${report.engine.running} last=${report.lastExecutionAtIso} next=${report.nextExecutionAtIso}`,
+  );
 }
