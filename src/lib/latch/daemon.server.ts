@@ -1,12 +1,22 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { loadSnapshot } from "@/lib/latch/polymarket";
+import { MarketStream, type MarketStreamUpdate } from "@/lib/latch/market-stream.server";
+import {
+  loadMarket,
+  loadQuotes,
+  type ClockInfo,
+  type WindowInfo,
+} from "@/lib/latch/polymarket";
 import { isoAt, nextCycleBoundary, STRATEGY_CYCLE_MS } from "@/lib/latch/schedule";
 import { decide, shouldStop, type LegPhase, type Side } from "@/lib/latch/strategy";
 import {
+  defaultDiagnostics,
   defaultSettings,
   type DeskSettings,
+  type FeedSource,
   type FeedState,
+  type LatencyDiagnostics,
+  type LatencyTrace,
   type LegView,
   type MarketView,
   type Quote,
@@ -18,8 +28,10 @@ import {
 const POLL_MS = 500;
 const STATE_FILE = join(process.cwd(), "data", "latch-state.json");
 const PAPER_ONLY = true;
-const STALE_MS = 5_000;
+const STALE_MS = 15_000;
 const CYCLE_GRACE_MS = 30_000;
+const ABSOLUTE_MAX_PRICE = 0.99;
+const MAX_TRACES = 24;
 
 function stamp() {
   return new Date().toISOString();
@@ -42,6 +54,11 @@ type Memory = {
   up: Quote;
   down: Quote;
   serverMs: number;
+  clock: ClockInfo;
+  clockCheckedAt: number;
+  streamClockSamples: number[];
+  streamClockOffset: number | null;
+  streamClockAt: number;
   lastTickMs: number;
   slug: string;
   clip1: LegPhase;
@@ -59,12 +76,17 @@ type Memory = {
   secret: string;
   stopped: boolean;
   tokens: { up: string; down: string } | null;
+  window: WindowInfo | null;
   client: Secure | null;
   clientKey: string;
   misses: number;
   orderBusy: boolean;
   lastCycleAt: number;
   nextCycleAt: number;
+  feedSource: FeedSource;
+  lastMarketPollAt: number;
+  latencies: LatencyTrace[];
+  latencyCount: number;
   lastErrorMessage: string;
   lastErrorAt: number;
   consecutiveFailures: number;
@@ -111,6 +133,7 @@ export type DeskSnapshot = DeskSettings & {
   tape: TapeItem[];
   keySet: boolean;
   sessionDetail: string;
+  diagnostics: LatencyDiagnostics;
 };
 
 type Slot = {
@@ -124,6 +147,7 @@ type Slot = {
   shuttingDown?: boolean;
   signalsInstalled?: boolean;
   saveChain?: Promise<void>;
+  stream?: MarketStream;
 };
 
 const slot: Slot = ((globalThis as { __latch?: Slot }).__latch ??= { tickStarted: 0 });
@@ -137,6 +161,11 @@ function mem(): Memory {
     up: { bid: null, ask: null },
     down: { bid: null, ask: null },
     serverMs: Date.now(),
+    clock: { offsetMs: 0, syncedAt: null, ageMs: null, source: "local" },
+    clockCheckedAt: 0,
+    streamClockSamples: [],
+    streamClockOffset: null,
+    streamClockAt: 0,
     lastTickMs: 0,
     slug: "",
     clip1: "idle",
@@ -154,12 +183,17 @@ function mem(): Memory {
     secret: "",
     stopped: false,
     tokens: null,
+    window: null,
     client: null,
     clientKey: "",
     misses: 0,
     orderBusy: false,
     lastCycleAt: 0,
     nextCycleAt: 0,
+    feedSource: "none",
+    lastMarketPollAt: 0,
+    latencies: [],
+    latencyCount: 0,
     lastErrorMessage: "",
     lastErrorAt: 0,
     consecutiveFailures: 0,
@@ -172,6 +206,45 @@ function mem(): Memory {
     lastSaveError: "",
   };
   return slot.mem;
+}
+
+function effectiveClock(): {
+  offsetMs: number;
+  source: "exchange" | "ws" | "local";
+  at: number | null;
+} {
+  const m = mem();
+  const now = Date.now();
+  const wsOffset =
+    m.streamClockOffset != null && m.streamClockAt > 0 && now - m.streamClockAt < 120_000
+      ? Math.round(m.streamClockOffset)
+      : null;
+  const exchangeOffset =
+    m.clock.source === "exchange" &&
+    m.clock.syncedAt != null &&
+    m.clockCheckedAt > 0 &&
+    now - m.clockCheckedAt < 120_000
+      ? m.clock.offsetMs
+      : null;
+  // Both sources can only read the exchange clock early (network delay,
+  // stale event stamps, whole-second /time), so the larger offset is the
+  // tighter bound on the real skew.
+  if (wsOffset != null && exchangeOffset != null) {
+    return wsOffset >= exchangeOffset
+      ? { offsetMs: wsOffset, source: "ws", at: m.streamClockAt }
+      : { offsetMs: exchangeOffset, source: "exchange", at: m.clockCheckedAt };
+  }
+  if (wsOffset != null) {
+    return { offsetMs: wsOffset, source: "ws", at: m.streamClockAt };
+  }
+  if (exchangeOffset != null) {
+    return { offsetMs: exchangeOffset, source: "exchange", at: m.clockCheckedAt };
+  }
+  return { offsetMs: 0, source: "local", at: null };
+}
+
+function serverNow(): number {
+  return Date.now() + effectiveClock().offsetMs;
 }
 
 function view(phase: LegPhase): LegView {
@@ -187,7 +260,7 @@ export function snapshot(): DeskSnapshot {
     ...m.settings,
     armed: m.armed,
     feed: m.feed,
-    serverNow: Date.now(),
+    serverNow: serverNow(),
     serverMs: m.serverMs,
     lastTickMs: m.lastTickMs,
     market: m.market,
@@ -203,7 +276,81 @@ export function snapshot(): DeskSnapshot {
     tape: m.tape,
     keySet: m.secret.trim().length > 0,
     sessionDetail: m.sessionDetail,
+    diagnostics: diagnosticsView(),
   };
+}
+
+function diagnosticsView(): LatencyDiagnostics {
+  const m = mem();
+  const now = Date.now();
+  const stream = slot.stream?.health(now);
+  const clock = effectiveClock();
+  const clockAge = clock.at != null ? now - clock.at : null;
+  const restAge = m.lastTickMs > 0 ? now - m.lastTickMs : null;
+  const feed =
+    m.feedSource === "rest"
+      ? {
+          source: m.feedSource,
+          state: (m.feed === "live" ? "live" : m.feed === "connecting" ? "connecting" : "down") as
+            | "connecting"
+            | "live"
+            | "down",
+          connected: true,
+          ready: Boolean(m.tokens),
+          fresh: m.feed === "live" && restAge != null && restAge <= STALE_MS,
+          lastMessageAgeMs: restAge,
+          reconnects: 0,
+          bookReady: {
+            yes: Boolean(m.up.bid != null || m.up.ask != null),
+            no: Boolean(m.down.bid != null || m.down.ask != null),
+          },
+          lastError: m.lastErrorMessage || null,
+          clockOffsetMs: clock.offsetMs,
+          clockAgeMs: clockAge,
+          clockSource: clock.source,
+        }
+      : stream
+        ? {
+            source: m.feedSource,
+            state: stream.state,
+            connected: stream.connected,
+            ready: stream.ready,
+            fresh: stream.fresh,
+            lastMessageAgeMs: stream.lastMessageAgeMs,
+            reconnects: stream.reconnects,
+            bookReady: stream.bookReady,
+            lastError: stream.lastError,
+            clockOffsetMs: clock.offsetMs,
+            clockAgeMs: clockAge,
+            clockSource: clock.source,
+          }
+        : {
+            ...defaultDiagnostics.feed,
+            source: m.feedSource,
+            state: m.feed,
+            lastError: m.lastErrorMessage || null,
+            clockOffsetMs: clock.offsetMs,
+            clockAgeMs: clockAge,
+            clockSource: clock.source,
+          };
+  const fills = m.latencies
+    .map((trace) => trace.trigger_to_fill_ms)
+    .filter((value): value is number => value != null)
+    .sort((a, b) => a - b);
+  return {
+    feed,
+    count: m.latencyCount,
+    last: m.latencies[0] ?? null,
+    recent: m.latencies.slice(0, 8),
+    p50TriggerToFillMs: percentile(fills, 0.5),
+    p95TriggerToFillMs: percentile(fills, 0.95),
+  };
+}
+
+function percentile(values: number[], p: number): number | null {
+  if (values.length === 0) return null;
+  const index = Math.min(values.length - 1, Math.max(0, Math.ceil(values.length * p) - 1));
+  return Math.round(values[index] * 10) / 10;
 }
 
 function pickSettings(input: Partial<DeskSettings>): DeskSettings {
@@ -266,13 +413,14 @@ export function updateArmed(armed: boolean) {
   void persist();
 }
 
-function tape(tone: TapeItem["tone"], title: string, detail: string) {
+function tape(tone: TapeItem["tone"], title: string, detail: string, ms?: number) {
   const row: TapeItem = {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     at: Date.now(),
     tone,
     title,
     detail,
+    ms,
   };
   const m = mem();
   m.tape = [row, ...m.tape].slice(0, 40);
@@ -294,6 +442,9 @@ function resetWindow(nextSlug: string, title: string, endMs: number) {
   m.skipNoted = { 1: "", 2: "" };
   m.stopped = false;
   m.tokens = null;
+  m.window = null;
+  m.up = { bid: null, ask: null };
+  m.down = { bid: null, ask: null };
   if (previous) {
     m.history = m.history.map((trade) =>
       trade.slug === previous ? { ...trade, closed: true } : trade,
@@ -309,64 +460,197 @@ function wait(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return Promise.race([
+    promise,
+    wait(ms).then(() => {
+      throw new Error(message);
+    }),
+  ]);
+}
+
+function ensureStream(): MarketStream {
+  slot.stream ??= new MarketStream({
+    onUpdate: handleStreamUpdate,
+    onState: handleStreamState,
+    onError: handleStreamError,
+    onRecovered: () => logInfo("market stream recovered"),
+  });
+  slot.stream.start();
+  return slot.stream;
+}
+
+function handleStreamUpdate(update: MarketStreamUpdate) {
+  const m = mem();
+  m.lastTickMs = Math.max(m.lastTickMs, update.receivedAt);
+  if (update.exchangeTs != null && update.type === "price_change") {
+    const sample = update.receivedAt - update.exchangeTs;
+    if (Math.abs(sample) < 10_000) {
+      const samples = [...m.streamClockSamples, sample].slice(-31).sort((a, b) => a - b);
+      m.streamClockSamples = samples;
+      const start = samples.length >= 5 ? 1 : 0;
+      const lower = samples.slice(start, start + 3);
+      m.streamClockOffset = -Math.round(
+        lower.reduce((sum, value) => sum + value, 0) / lower.length,
+      );
+      m.streamClockAt = update.receivedAt;
+    }
+  }
+  m.serverMs = serverNow();
+  if (update.ready) {
+    if (update.side === "yes") m.up = update.quote;
+    else m.down = update.quote;
+  }
+  m.feed = "live";
+  m.feedSource = "ws";
+  m.misses = 0;
+  clearFeedFailure();
+  if (!update.ready || !update.bestChanged) return;
+  markHistory();
+  scheduleConsider(update.receivedAt, update.exchangeTs, "ws");
+}
+
+function handleStreamState(state: string) {
+  const m = mem();
+  if (state === "connecting" || state === "reconnecting") {
+    if (!slot.stream?.isFresh()) m.feed = m.market ? "connecting" : "down";
+  } else if (state === "live") {
+    m.feedSource = "ws";
+  } else if (state === "idle") {
+    if (m.feedSource === "ws" && m.feed === "live") m.feed = "connecting";
+  }
+}
+
+let lastStreamErrorAt = 0;
+
+function handleStreamError(message: string) {
+  const now = Date.now();
+  if (now - lastStreamErrorAt < 5_000) return;
+  lastStreamErrorAt = now;
+  logError("market stream error", message);
+}
+
+function clearFeedFailure() {
+  const m = mem();
+  if (m.consecutiveFailures > 0) {
+    if (m.feed === "down") {
+      logInfo(`market feed recovered after ${m.consecutiveFailures} failed attempt(s)`);
+    }
+    m.consecutiveFailures = 0;
+    m.lastErrorMessage = "";
+    m.lastErrorAt = 0;
+  }
+  m.failNoted = "";
+}
+
+function markHistory() {
+  const m = mem();
+  const slug = m.market?.slug;
+  if (!slug) return;
+  m.history = m.history.map((trade) => {
+    if (trade.slug !== slug || trade.closed || trade.exit != null) return trade;
+    const mark = trade.side === "yes" ? m.up.bid : m.down.bid;
+    if (mark == null || (trade.mark != null && Math.abs(trade.mark - mark) < 0.005)) return trade;
+    return { ...trade, mark };
+  });
+}
+
+function applyWindow(market: { serverMs: number; window: WindowInfo; clock: ClockInfo }) {
+  const m = mem();
+  const { window } = market;
+  m.serverMs = market.serverMs;
+  m.clock = market.clock;
+  m.clockCheckedAt = Date.now();
+  m.window = window;
+  m.market = {
+    slug: window.slug,
+    title: window.title,
+    endMs: window.endMs,
+    startMs: window.startMs,
+    minShares: window.minShares,
+    tick: window.tick,
+    accepting: window.accepting,
+  };
+  if (window.slug !== m.slug) resetWindow(window.slug, window.title, window.endMs);
+  if (m.nextCycleAt <= Date.now()) {
+    m.nextCycleAt =
+      window.endMs > Date.now() ? window.endMs : nextCycleBoundary(Date.now());
+  }
+  m.tokens = { up: window.up, down: window.down };
+  ensureStream().setTokens(window.up, window.down);
+}
+
+function scheduleConsider(
+  bookReceivedAt: number,
+  exchangeTs: number | null,
+  source: FeedSource,
+) {
+  const m = mem();
+  if (!m.armed || !m.market || m.orderBusy) return;
+  const now = serverNow();
+  if (now >= m.market.endMs) return;
+  m.orderBusy = true;
+  void consider(now, m.market.endMs, { bookReceivedAt, exchangeTs, source })
+    .catch((err) => logError("strategy tick failed", err))
+    .finally(() => {
+      mem().orderBusy = false;
+    });
+}
+
 async function tick() {
   if (slot.ticking || slot.shuttingDown) return;
   slot.ticking = true;
   slot.tickStarted = Date.now();
   const m = mem();
   try {
-    const wasDown = m.feed === "down";
-    const snap = await Promise.race([
-      loadSnapshot(),
-      wait(8_000).then(() => {
-        throw new Error("Market feed timed out.");
-      }),
-    ]);
-    m.serverMs = snap.serverMs;
-    m.lastTickMs = Date.now();
-    m.feed = "live";
-    m.failNoted = "";
-    if (m.consecutiveFailures > 0) {
-      if (wasDown) {
-        logInfo(`market feed recovered after ${m.consecutiveFailures} failed attempt(s)`);
+    const startedAt = Date.now();
+    const before = slot.stream?.health(startedAt);
+    if (before?.lastMessageAt) m.lastTickMs = Math.max(m.lastTickMs, before.lastMessageAt);
+    const streamFresh = slot.stream?.isFresh(startedAt) ?? false;
+    const pollMs = streamFresh ? 2_000 : 1_000;
+    const nearBoundary = Boolean(m.window && m.window.endMs - startedAt < 2_500);
+    const marketDue =
+      !m.window || nearBoundary || startedAt - m.lastMarketPollAt >= pollMs;
+
+    if (marketDue) {
+      try {
+        const market = await withTimeout(loadMarket(), 6_000, "Market metadata timed out.");
+        m.lastMarketPollAt = Date.now();
+        applyWindow(market);
+      } catch (err) {
+        if (!(slot.stream?.isFresh())) throw err;
       }
-      m.consecutiveFailures = 0;
-      m.lastErrorMessage = "";
-      m.lastErrorAt = 0;
     }
-    m.up = snap.up;
-    m.down = snap.down;
-    m.market = {
-      slug: snap.window.slug,
-      title: snap.window.title,
-      endMs: snap.window.endMs,
-      startMs: snap.window.startMs,
-      minShares: snap.window.minShares,
-      tick: snap.window.tick,
-      accepting: snap.window.accepting,
-    };
-    if (snap.window.slug !== m.slug)
-      resetWindow(snap.window.slug, snap.window.title, snap.window.endMs);
-    if (m.nextCycleAt <= Date.now())
-      m.nextCycleAt =
-        snap.window.endMs > Date.now() ? snap.window.endMs : nextCycleBoundary(Date.now());
-    m.tokens = { up: snap.window.up, down: snap.window.down };
-    m.misses = 0;
+
+    const fresh = slot.stream?.isFresh() ?? false;
+    if (fresh) {
+      const health = slot.stream?.health();
+      if (health?.lastMessageAt) m.lastTickMs = Math.max(m.lastTickMs, health.lastMessageAt);
+      m.feed = "live";
+      m.feedSource = "ws";
+      m.serverMs = serverNow();
+      m.misses = 0;
+      clearFeedFailure();
+      return;
+    }
+
+    if (!m.window) throw new Error("Could not load the Bitcoin window.");
+    const quotes = await withTimeout(
+      loadQuotes(m.window),
+      5_000,
+      "Market order books timed out.",
+    );
+    const receivedAt = Date.now();
+    m.up = quotes.up;
+    m.down = quotes.down;
+    m.lastTickMs = receivedAt;
     m.feed = "live";
-    m.history = m.history.map((trade) => {
-      if (trade.slug !== snap.window.slug || trade.closed || trade.exit != null) return trade;
-      const mark = trade.side === "yes" ? snap.up.bid : snap.down.bid;
-      if (mark == null || (trade.mark != null && Math.abs(trade.mark - mark) < 0.005)) return trade;
-      return { ...trade, mark };
-    });
-    if (m.armed && snap.serverMs < snap.window.endMs && !m.orderBusy) {
-      m.orderBusy = true;
-      void consider(snap.serverMs, snap.window.endMs)
-        .catch((err) => logError("strategy tick failed", err))
-        .finally(() => {
-          mem().orderBusy = false;
-        });
-    }
+    m.feedSource = "rest";
+    m.serverMs = serverNow();
+    m.misses = 0;
+    clearFeedFailure();
+    markHistory();
+    scheduleConsider(receivedAt, null, "rest");
   } catch (err) {
     m.misses += 1;
     m.consecutiveFailures += 1;
@@ -375,6 +659,7 @@ async function tick() {
     m.lastErrorMessage = message;
     if (m.market && m.misses < 8) return;
     m.feed = "down";
+    m.feedSource = "none";
     if (m.failNoted !== message) {
       m.failNoted = message;
       logError(`market feed error (${m.consecutiveFailures})`, message);
@@ -387,11 +672,18 @@ async function tick() {
   }
 }
 
-async function consider(now: number, endMs: number) {
+type FeedTiming = {
+  bookReceivedAt: number | null;
+  exchangeTs: number | null;
+  source: FeedSource;
+};
+
+async function consider(now: number, endMs: number, feed: FeedTiming) {
   if (slot.shuttingDown) return;
   const m = mem();
   if (!m.market) return;
   if (await tryStop()) return;
+  const triggerDetectedAt = Date.now();
   const decision = decide({
     now,
     endMs,
@@ -423,20 +715,128 @@ async function consider(now: number, endMs: number) {
   const phase = decision.clip === 1 ? m.clip1 : m.clip2;
   if (phase !== "idle") return;
   if (PAPER_ONLY || m.settings.mode === "paper") {
+    const preparedAt = Date.now();
+    const shares = decision.usd / decision.ask;
+    const submittedAt = Date.now();
+    const fillAt = Date.now();
     rememberBuy(
       decision.clip,
       decision.side,
       decision.usd,
       decision.ask,
-      decision.usd / decision.ask,
+      shares,
+      Math.round(fillAt - triggerDetectedAt),
     );
+    recordLatency({
+      triggerDetectedAt,
+      bookReceivedAt: feed.bookReceivedAt,
+      exchangeTs: feed.exchangeTs,
+      preparedAt,
+      submittedAt,
+      ackAt: null,
+      fillAt,
+      clip: decision.clip,
+      side: decision.side,
+      price: decision.ask,
+      usd: decision.usd,
+      shares,
+      source: feed.source,
+      simulated: true,
+      status: "filled",
+    });
     return;
   }
   if (!m.secret.trim()) {
     noteLiveKey();
     return;
   }
-  await liveBuy(decision.clip, decision.side, decision.usd, decision.ask, decision.maxPrice);
+  await liveBuy(decision.clip, decision.side, decision.usd, decision.ask, decision.maxPrice, {
+    triggerDetectedAt,
+    bookReceivedAt: feed.bookReceivedAt,
+    exchangeTs: feed.exchangeTs,
+    source: feed.source,
+  });
+}
+
+function recordLatency(input: {
+  triggerDetectedAt: number;
+  bookReceivedAt: number | null;
+  exchangeTs: number | null;
+  preparedAt: number;
+  submittedAt: number;
+  ackAt: number | null;
+  fillAt: number | null;
+  clip: 1 | 2;
+  side: Side;
+  price: number;
+  usd: number;
+  shares: number | null;
+  source: FeedSource;
+  simulated: boolean;
+  status: LatencyTrace["status"];
+}) {
+  const m = mem();
+  const receivedServer =
+    input.bookReceivedAt != null ? input.bookReceivedAt + effectiveClock().offsetMs : null;
+  const feedDelay =
+    receivedServer != null && input.exchangeTs != null
+      ? Math.round(receivedServer - input.exchangeTs)
+      : null;
+  const triggerProcessing = Math.max(
+    0,
+    input.triggerDetectedAt - (input.bookReceivedAt ?? input.triggerDetectedAt),
+  );
+  const trace: LatencyTrace = {
+    id: `${input.triggerDetectedAt.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    at: input.triggerDetectedAt,
+    slug: m.slug,
+    clip: input.clip,
+    side: input.side,
+    mode: m.settings.mode,
+    source: input.source,
+    price: input.price,
+    usd: input.usd,
+    shares: input.shares,
+    status: input.status,
+    simulated: input.simulated,
+    book_received_at: input.bookReceivedAt ?? input.triggerDetectedAt,
+    trigger_detected_at: input.triggerDetectedAt,
+    order_prepared_at: input.preparedAt,
+    order_submitted_at: input.submittedAt,
+    exchange_ack_at: input.ackAt,
+    fill_at: input.fillAt,
+    exchange_ts: input.exchangeTs,
+    feed_delay_ms: feedDelay,
+    trigger_processing_ms: triggerProcessing,
+    order_preparation_ms: Math.max(0, input.preparedAt - input.triggerDetectedAt),
+    submit_to_ack_ms:
+      input.ackAt != null ? Math.max(0, input.ackAt - input.submittedAt) : null,
+    trigger_to_fill_ms:
+      input.fillAt != null ? Math.max(0, input.fillAt - input.triggerDetectedAt) : null,
+  };
+  m.latencies = [trace, ...m.latencies].slice(0, MAX_TRACES);
+  m.latencyCount += 1;
+  logInfo(
+    `latency ${JSON.stringify({
+      slug: trace.slug,
+      clip: trace.clip,
+      side: trace.side,
+      status: trace.status,
+      simulated: trace.simulated,
+      source: trace.source,
+      feed_delay_ms: trace.feed_delay_ms,
+      trigger_processing_ms: trace.trigger_processing_ms,
+      order_preparation_ms: trace.order_preparation_ms,
+      submit_to_ack_ms: trace.submit_to_ack_ms,
+      trigger_to_fill_ms: trace.trigger_to_fill_ms,
+      book_received_at: trace.book_received_at,
+      trigger_detected_at: trace.trigger_detected_at,
+      order_prepared_at: trace.order_prepared_at,
+      order_submitted_at: trace.order_submitted_at,
+      exchange_ack_at: trace.exchange_ack_at,
+      fill_at: trace.fill_at,
+    })}`,
+  );
 }
 
 async function tryStop(): Promise<boolean> {
@@ -475,12 +875,19 @@ function closeFirst(price: number) {
   tape(
     "hot",
     "Stop closed trade 1",
-    `Sold at ${Math.round(price * 100)}A�, the price that was available.`,
+    `Sold at ${Math.round(price * 100)}¢, the price that was available.`,
   );
   void persist();
 }
 
-function rememberBuy(clip: 1 | 2, side: Side, usd: number, ask: number, shares: number) {
+function rememberBuy(
+  clip: 1 | 2,
+  side: Side,
+  usd: number,
+  ask: number,
+  shares: number,
+  latencyMs?: number,
+) {
   const m = mem();
   if (!m.market) return;
   const mark = side === "yes" ? m.up.bid : m.down.bid;
@@ -524,6 +931,7 @@ function rememberBuy(clip: 1 | 2, side: Side, usd: number, ask: number, shares: 
     side === "yes" ? "up" : "down",
     title,
     `Bought $${usd.toFixed(2)} at ${Math.round(ask * 100)}¢.`,
+    latencyMs,
   );
   void persist();
 }
@@ -536,31 +944,83 @@ function noteLiveKey() {
   tape("warn", "Live needs a key", detail);
 }
 
-async function liveBuy(clip: 1 | 2, side: Side, usd: number, ask: number, maxPrice: number) {
+async function liveBuy(
+  clip: 1 | 2,
+  side: Side,
+  usd: number,
+  ask: number,
+  maxPrice: number,
+  timing: {
+    triggerDetectedAt: number;
+    bookReceivedAt: number | null;
+    exchangeTs: number | null;
+    source: FeedSource;
+  },
+) {
   if (PAPER_ONLY) return;
   const m = mem();
+  const trace = (input: {
+    preparedAt: number;
+    submittedAt: number;
+    ackAt: number | null;
+    fillAt: number | null;
+    shares: number | null;
+    status: LatencyTrace["status"];
+  }) =>
+    recordLatency({
+      ...timing,
+      ...input,
+      clip,
+      side,
+      price: ask,
+      usd,
+      simulated: false,
+    });
   const asset = side === "yes" ? m.tokens?.up : m.tokens?.down;
-  if (!asset) return;
+  if (!asset) {
+    trace({
+      preparedAt: timing.triggerDetectedAt,
+      submittedAt: timing.triggerDetectedAt,
+      ackAt: null,
+      fillAt: null,
+      shares: null,
+      status: "error",
+    });
+    return;
+  }
   if (m.attempts[clip] >= 8) {
     if (clip === 1) m.clip1 = "blocked";
     else m.clip2 = "blocked";
     tape("warn", `Trade ${clip} paused`, "Stopped after 8 live misses this window.");
+    trace({
+      preparedAt: timing.triggerDetectedAt,
+      submittedAt: timing.triggerDetectedAt,
+      ackAt: null,
+      fillAt: null,
+      shares: null,
+      status: "error",
+    });
     return;
   }
   m.attempts[clip] += 1;
   if (clip === 1) m.clip1 = "inflight";
   else m.clip2 = "inflight";
+  let preparedAt = timing.triggerDetectedAt;
+  let submittedAt = timing.triggerDetectedAt;
   try {
     const client = await ensureClient();
     const { OrderSide, OrderType } = await import("@polymarket/client");
+    preparedAt = Date.now();
+    submittedAt = Date.now();
     const response = await client.placeMarketOrder({
       assetId: asset,
       side: OrderSide.BUY,
       amount: usd.toFixed(2),
       maxSpend: usd.toFixed(2),
-      maxPrice: maxPrice.toFixed(2),
+      maxPrice: Math.min(maxPrice, ABSOLUTE_MAX_PRICE).toFixed(2),
       orderType: OrderType.FAK,
     });
+    const ackAt = Date.now();
     if (response.ok && response.status === "live") {
       if (response.orderId) {
         try {
@@ -572,6 +1032,7 @@ async function liveBuy(clip: 1 | 2, side: Side, usd: number, ask: number, maxPri
       if (clip === 1) m.clip1 = "idle";
       else m.clip2 = "idle";
       tape("warn", `Trade ${clip} rested`, "FAK came back live and was cancelled. Retrying.");
+      trace({ preparedAt, submittedAt, ackAt, fillAt: null, shares: null, status: "missed" });
       return;
     }
     if (response.ok && (response.status === "matched" || response.status === "delayed")) {
@@ -579,7 +1040,8 @@ async function liveBuy(clip: 1 | 2, side: Side, usd: number, ask: number, maxPri
       const got = Number(response.takingAmount);
       const filled = Number.isFinite(spent) && spent > 0 ? spent : usd;
       const shares = Number.isFinite(got) && got > 0 ? got : filled / ask;
-      rememberBuy(clip, side, filled, ask, shares);
+      rememberBuy(clip, side, filled, ask, shares, Math.round(ackAt - timing.triggerDetectedAt));
+      trace({ preparedAt, submittedAt, ackAt, fillAt: ackAt, shares, status: "filled" });
       m.sessionDetail = "Live order matched.";
       return;
     }
@@ -591,15 +1053,25 @@ async function liveBuy(clip: 1 | 2, side: Side, usd: number, ask: number, maxPri
       else m.clip2 = "blocked";
       m.sessionDetail = "Not enough pUSD or allowance on the funder wallet.";
       tape("hot", `Trade ${clip} rejected`, m.sessionDetail);
+      trace({ preparedAt, submittedAt, ackAt, fillAt: null, shares: null, status: "error" });
       return;
     }
     tape("warn", `Trade ${clip} missed`, String(message ?? "Order was not filled."));
+    trace({ preparedAt, submittedAt, ackAt, fillAt: null, shares: null, status: "missed" });
   } catch (err) {
     if (clip === 1 && m.clip1 === "inflight") m.clip1 = "idle";
     if (clip === 2 && m.clip2 === "inflight") m.clip2 = "idle";
     const message = err instanceof Error ? err.message : "Order failed";
     m.sessionDetail = message;
     tape("hot", `Trade ${clip} error`, message);
+    trace({
+      preparedAt,
+      submittedAt,
+      ackAt: null,
+      fillAt: null,
+      shares: null,
+      status: "error",
+    });
   }
 }
 
@@ -776,7 +1248,11 @@ async function restore() {
   m.client = null;
   m.clientKey = "";
   m.tokens = null;
+  m.window = null;
   m.feed = "connecting";
+  m.feedSource = "none";
+  m.latencies = [];
+  m.latencyCount = 0;
   m.orderBusy = false;
   m.consecutiveFailures = 0;
   m.lastErrorMessage = "";
@@ -813,6 +1289,7 @@ function installSignalHandlers() {
     slot.shuttingDown = true;
     if (slot.timer) clearInterval(slot.timer);
     slot.timer = undefined;
+    slot.stream?.stop();
     const m = slot.mem;
     if (m) {
       m.lastShutdownReason = signal;
@@ -919,6 +1396,8 @@ export type LatchHealth = {
     mode: "paper";
     armed: boolean;
     feed: FeedState;
+    feedSource: FeedSource;
+    diagnostics: LatencyDiagnostics;
     lastTickMs: number;
     lastTickAgeMs: number | null;
     stale: boolean;
@@ -944,7 +1423,14 @@ export function health(): LatchHealth {
   const stale = lastTickAgeMs == null || lastTickAgeMs > STALE_MS;
   const running = Boolean(slot.timer);
   const cycleOverdue = m.nextCycleAt > 0 && m.nextCycleAt + CYCLE_GRACE_MS < now;
-  const healthy = running && m.feed === "live" && !stale && Boolean(m.market) && !cycleOverdue;
+  const diagnostics = diagnosticsView();
+  const healthy =
+    running &&
+    m.feed === "live" &&
+    !stale &&
+    diagnostics.feed.fresh &&
+    Boolean(m.market) &&
+    !cycleOverdue;
   const state = !running ? "stopped" : m.armed ? "active" : "idle";
   const lastExecutionAt = m.lastCycleAt || m.lastTickMs || slot.startedAt || now;
   let nextExecutionAt = m.nextCycleAt;
@@ -998,12 +1484,14 @@ export function health(): LatchHealth {
       running,
       healthy,
       mode: "paper",
-      armed: m.armed,
-      feed: m.feed,
-      lastTickMs: m.lastTickMs,
-      lastTickAgeMs,
-      stale,
-      slug: m.slug,
+    armed: m.armed,
+    feed: m.feed,
+    feedSource: m.feedSource,
+    diagnostics,
+    lastTickMs: m.lastTickMs,
+    lastTickAgeMs,
+    stale,
+    slug: m.slug,
       market: m.market,
       up: m.up,
       down: m.down,

@@ -19,6 +19,59 @@ export type MarketView = {
 
 export type Quote = { bid: number | null; ask: number | null };
 
+export type FeedSource = "none" | "ws" | "rest";
+
+export type LatencyTrace = {
+  id: string;
+  at: number;
+  slug: string;
+  clip: 1 | 2;
+  side: Side;
+  mode: RunMode;
+  source: FeedSource;
+  price: number;
+  usd: number;
+  shares: number | null;
+  status: "filled" | "missed" | "error";
+  simulated: boolean;
+  book_received_at: number;
+  trigger_detected_at: number;
+  order_prepared_at: number;
+  order_submitted_at: number;
+  exchange_ack_at: number | null;
+  fill_at: number | null;
+  exchange_ts: number | null;
+  feed_delay_ms: number | null;
+  trigger_processing_ms: number;
+  order_preparation_ms: number;
+  submit_to_ack_ms: number | null;
+  trigger_to_fill_ms: number | null;
+};
+
+export type FeedDiagnostics = {
+  source: FeedSource;
+  state: "idle" | "connecting" | "live" | "reconnecting" | "down";
+  connected: boolean;
+  ready: boolean;
+  fresh: boolean;
+  lastMessageAgeMs: number | null;
+  reconnects: number;
+  bookReady: { yes: boolean; no: boolean };
+  lastError: string | null;
+  clockOffsetMs: number;
+  clockAgeMs: number | null;
+  clockSource: "exchange" | "ws" | "local";
+};
+
+export type LatencyDiagnostics = {
+  feed: FeedDiagnostics;
+  count: number;
+  last: LatencyTrace | null;
+  recent: LatencyTrace[];
+  p50TriggerToFillMs: number | null;
+  p95TriggerToFillMs: number | null;
+};
+
 export type TapeTone = "up" | "down" | "warn" | "muted" | "hot";
 
 export type TapeItem = {
@@ -82,12 +135,35 @@ type DeskState = DeskSettings & {
   secondUsd: number | null;
   history: TradeFill[];
   tape: TapeItem[];
+  diagnostics: LatencyDiagnostics;
   setSettings: (patch: Partial<DeskSettings>) => void;
   hydrate: (patch: Partial<DeskSettings> & { keySet?: boolean; history?: TradeFill[] }) => void;
 };
 
 const SETTINGS_KEY = "latch-settings-v1";
 const HISTORY_KEY = "latch-history-v1";
+
+export const defaultDiagnostics: LatencyDiagnostics = {
+  feed: {
+    source: "none",
+    state: "idle",
+    connected: false,
+    ready: false,
+    fresh: false,
+    lastMessageAgeMs: null,
+    reconnects: 0,
+    bookReady: { yes: false, no: false },
+    lastError: null,
+    clockOffsetMs: 0,
+    clockAgeMs: null,
+    clockSource: "local",
+  },
+  count: 0,
+  last: null,
+  recent: [],
+  p50TriggerToFillMs: null,
+  p95TriggerToFillMs: null,
+};
 
 export const defaultSettings: DeskSettings = {
   stake: 1,
@@ -125,6 +201,7 @@ export const useDesk = create<DeskState>((set) => ({
   secondUsd: null,
   history: [],
   tape: [],
+  diagnostics: defaultDiagnostics,
   setSettings: (patch) =>
     set((s) => {
       const next = { ...s, ...patch };

@@ -23,22 +23,52 @@ export type FeedSnapshot = {
   down: Quote;
 };
 
+export type ClockInfo = {
+  offsetMs: number;
+  syncedAt: number | null;
+  ageMs: number | null;
+  source: "exchange" | "local";
+};
+
+export type MarketSnapshot = {
+  serverMs: number;
+  window: WindowInfo;
+  clock: ClockInfo;
+};
+
 const windowCache = new Map<string, WindowInfo>();
+let clockSamples: number[] = [];
 let clockOffset = 0;
 let clockAt = 0;
+let clockSource: "exchange" | "local" = "local";
 let lastGood: FeedSnapshot | null = null;
 
-export async function loadSnapshot(): Promise<FeedSnapshot> {
+export async function loadMarket(): Promise<MarketSnapshot> {
   const serverMs = await readClock();
+  const clock = clockHealth();
   const startSec = Math.floor(serverMs / 1000 / WINDOW_SEC) * WINDOW_SEC;
   const window =
     (await loadWindow(startSec)) ??
     (await loadWindow(startSec - WINDOW_SEC)) ??
     (await loadWindow(startSec + WINDOW_SEC));
-  if (!window) {
-    if (lastGood && serverMs - lastGood.serverMs < 20_000) return { ...lastGood, serverMs };
-    throw new Error("Could not load the Bitcoin window.");
-  }
+  if (!window) throw new Error("Could not load the Bitcoin window.");
+  return { serverMs, window, clock };
+}
+
+export async function loadQuotes(window: WindowInfo): Promise<{
+  up: Quote;
+  down: Quote;
+}> {
+  const books = await loadBooks([window.up, window.down]);
+  return {
+    up: books[window.up] ?? { bid: null, ask: null },
+    down: books[window.down] ?? { bid: null, ask: null },
+  };
+}
+
+export async function loadSnapshot(): Promise<FeedSnapshot> {
+  const market = await loadMarket();
+  const { serverMs, window } = market;
   const same = lastGood?.window.slug === window.slug ? lastGood : null;
   let up = same?.up ?? { bid: null, ask: null };
   let down = same?.down ?? { bid: null, ask: null };
@@ -57,6 +87,20 @@ export async function loadSnapshot(): Promise<FeedSnapshot> {
   return snap;
 }
 
+export function estimateServerNow(): number {
+  if (clockAt && Date.now() - clockAt < 120_000) return Date.now() + clockOffset;
+  return Date.now();
+}
+
+export function clockHealth(): ClockInfo {
+  return {
+    offsetMs: Math.round(clockOffset),
+    syncedAt: clockAt || null,
+    ageMs: clockAt ? Date.now() - clockAt : null,
+    source: clockSource,
+  };
+}
+
 async function readClock(): Promise<number> {
   if (clockAt && Date.now() - clockAt < 20_000) return Date.now() + clockOffset;
   try {
@@ -65,12 +109,19 @@ async function readClock(): Promise<number> {
     if (!Number.isFinite(server) || server < 1_000_000_000_000) {
       throw new Error("Polymarket clock did not return a timestamp.");
     }
-    clockOffset = server - Date.now();
+    // /time floors to whole seconds, so every sample reads early. The best
+    // estimate in a short window is the highest offset (least truncated).
+    clockSamples = [...clockSamples, server - Date.now()].slice(-8);
+    clockOffset = Math.max(...clockSamples);
     clockAt = Date.now();
+    clockSource = "exchange";
     return server;
   } catch (err) {
     if (clockAt) return Date.now() + clockOffset;
-    if (lastGood) return Date.now();
+    if (lastGood) {
+      clockSource = "local";
+      return Date.now();
+    }
     throw err;
   }
 }

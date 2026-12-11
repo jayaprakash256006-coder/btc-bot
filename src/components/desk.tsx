@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ArrowDownRight, ArrowUpRight, Radio } from "lucide-react";
 import { shownCents, spreadCents } from "@/lib/latch/strategy";
-import { fillPnl, queueArm, settingsLocked, useDesk, type RunMode, type Side, type TradeFill, type WalletMode } from "@/lib/latch/store";
+import { fillPnl, queueArm, settingsLocked, useDesk, type LatencyDiagnostics, type RunMode, type Side, type TradeFill, type WalletMode } from "@/lib/latch/store";
 import { forgetKey, getDesk, saveKey } from "@/lib/latch/remote";
 
 type Tab = "desk" | "history";
@@ -93,7 +93,8 @@ export function Desk() {
   }, 0);
   const secondUsd = Math.round((desk.firstUsd ?? desk.stake) * desk.multiplier * 100) / 100;
 
-  const feedStale = Boolean(synced && desk.lastTickMs && synced - desk.lastTickMs > 5_000);
+  const feedDiag = desk.diagnostics.feed;
+  const feedStale = Boolean(desk.market && !feedDiag.fresh);
   const feedLabel =
     desk.feed === "down"
       ? "Feed down"
@@ -101,7 +102,11 @@ export function Desk() {
         ? "Connecting"
         : feedStale
           ? "Feed stale"
-          : "Book live";
+          : feedDiag.source === "ws"
+            ? "Book live · WS"
+            : feedDiag.source === "rest"
+              ? "Book live · REST"
+              : "Book live";
 
   const sessionLine = useMemo(() => {
     if (desk.mode === "paper") {
@@ -450,10 +455,12 @@ export function Desk() {
             </article>
           </section>
 
+          <LatencyPanel diag={desk.diagnostics} />
+
           <section className="mt-4 rounded-2xl border border-line bg-surface">
             <div className="flex items-center justify-between border-b border-line px-4 py-3">
               <h2 className="text-sm font-medium">Execution tape</h2>
-              <p className="font-mono text-xs text-muted">Signal to ack, milliseconds</p>
+              <p className="font-mono text-xs text-muted">Trigger to fill, milliseconds</p>
             </div>
             {desk.tape.length === 0 ? (
               <p className="px-4 py-8 text-sm leading-relaxed text-muted">
@@ -479,6 +486,106 @@ export function Desk() {
         </>
       )}
     </main>
+  );
+}
+
+function LatencyPanel({ diag }: { diag: LatencyDiagnostics }) {
+  const feed = diag.feed;
+  const last = diag.last;
+  const source =
+    feed.source === "ws" ? "WebSocket" : feed.source === "rest" ? "REST fallback" : "No feed";
+  return (
+    <section className="mt-4 rounded-2xl border border-line bg-surface">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
+        <div>
+          <h2 className="text-sm font-medium">Feed & latency</h2>
+          <p className="mt-0.5 text-xs text-muted">
+            Order-book path and simulated paper timing, measured on the server.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 font-mono text-xs text-muted">
+          <span className={`size-1.5 rounded-full ${feed.fresh ? "bg-lime" : "bg-hot"}`} />
+          <span>{feed.fresh ? "Fresh" : "Stale"}</span>
+          <span>·</span>
+          <span>{source}</span>
+        </div>
+      </div>
+      <dl className="grid grid-cols-2 gap-px border-b border-line bg-line sm:grid-cols-3 lg:grid-cols-6">
+        <Diag label="Feed state" value={`${feed.state} · ${feed.reconnects} reconnects`} />
+        <Diag label="Last message" value={formatAge(feed.lastMessageAgeMs)} />
+        <Diag
+          label="Books"
+          value={`YES ${feed.bookReady.yes ? "ready" : "waiting"} · NO ${feed.bookReady.no ? "ready" : "waiting"}`}
+        />
+        <Diag
+          label="Clock offset"
+          value={`${formatSignedMs(feed.clockOffsetMs)} · ${feed.clockSource}`}
+        />
+        <Diag label="Trigger → fill p50" value={formatMs(diag.p50TriggerToFillMs)} />
+        <Diag label="Trigger → fill p95" value={formatMs(diag.p95TriggerToFillMs)} />
+      </dl>
+
+      {last ? (
+        <div className="border-b border-line px-4 py-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <p className="text-sm">
+              Last fill
+              <span className="ml-2 font-mono text-xs text-muted">
+                {last.mode} · trade {last.clip} · {sideName(last.side)} · {last.status}
+              </span>
+            </p>
+            <p className="font-mono text-xs text-muted">
+              {last.simulated ? "Simulated paper fill" : "Live order"}
+            </p>
+          </div>
+          <dl className="mt-3 grid grid-cols-2 gap-px bg-line sm:grid-cols-3 lg:grid-cols-6">
+            <Diag label="Trigger → fill" value={formatMs(last.trigger_to_fill_ms)} />
+            <Diag label="Feed delay" value={formatSignedMs(last.feed_delay_ms)} />
+            <Diag label="Trigger processing" value={formatMs(last.trigger_processing_ms)} />
+            <Diag label="Order preparation" value={formatMs(last.order_preparation_ms)} />
+            <Diag label="Submit → ack" value={formatMs(last.submit_to_ack_ms)} />
+            <Diag label="Source" value={last.source === "ws" ? "WebSocket" : "REST"} />
+          </dl>
+        </div>
+      ) : (
+        <p className="border-b border-line px-4 py-5 text-sm leading-relaxed text-muted">
+          No latency sample yet. Arm the desk; the next paper fill records the full trigger-to-fill
+          path here.
+        </p>
+      )}
+
+      {diag.recent.length > 0 ? (
+        <ol className="divide-y divide-line">
+          {diag.recent.slice(0, 4).map((trace) => (
+            <li
+              key={trace.id}
+              className="grid grid-cols-[5.5rem_1fr_auto] items-baseline gap-2 px-4 py-2 font-mono text-xs"
+            >
+              <time className="text-muted">{formatClock(trace.at)}</time>
+              <span className="min-w-0 truncate text-muted">
+                Trade {trace.clip} · {sideName(trace.side)} · {trace.source.toUpperCase()} ·{" "}
+                {trace.simulated ? "paper" : "live"}
+              </span>
+              <span className="text-fg">
+                {trace.status} · {formatMs(trace.trigger_to_fill_ms)}
+              </span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      {feed.lastError ? (
+        <p className="border-t border-line px-4 py-2 font-mono text-xs text-hot">{feed.lastError}</p>
+      ) : null}
+    </section>
+  );
+}
+
+function Diag({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="bg-surface px-4 py-3">
+      <dt className="text-xs text-muted">{label}</dt>
+      <dd className="mt-1 font-mono text-sm text-fg">{value}</dd>
+    </div>
   );
 }
 
@@ -737,6 +844,23 @@ function formatRemain(ms: number) {
 
 function formatClock(at: number) {
   return new Date(at).toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function formatMs(value: number | null) {
+  if (value == null) return "—";
+  return `${Math.round(value * 10) / 10} ms`;
+}
+
+function formatSignedMs(value: number | null) {
+  if (value == null) return "—";
+  if (Math.abs(value) < 0.05) return "0 ms";
+  return `${value > 0 ? "+" : "-"}${formatMs(Math.abs(value))}`;
+}
+
+function formatAge(value: number | null) {
+  if (value == null) return "—";
+  if (value < 1000) return `${Math.max(0, Math.round(value))} ms`;
+  return `${(value / 1000).toFixed(value < 10_000 ? 1 : 0)} s`;
 }
 
 function progressWidth(startMs: number, endMs: number, now: number) {

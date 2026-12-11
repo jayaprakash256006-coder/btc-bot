@@ -35,6 +35,7 @@ export type SkipDecision = {
 export type Decision = { kind: "none" } | BuyDecision | SkipDecision;
 
 const CAP = 0.99;
+export const FIRST_TRADE_LOCKOUT_MS = 15_000;
 
 export function centsToPrice(cents: number): number {
   return Math.round(cents) / 100;
@@ -114,6 +115,14 @@ export function decide(input: {
     const yesAsk = shownCents(input.yes.ask) === Math.round(cfg.firstCents) ? input.yes.ask : null;
     const noAsk = shownCents(input.no.ask) === Math.round(cfg.firstCents) ? input.no.ask : null;
     const side: Side | null = yesAsk != null ? "yes" : noAsk != null ? "no" : null;
+    if (side && input.now >= input.endMs - FIRST_TRADE_LOCKOUT_MS) {
+      return {
+        kind: "skip",
+        clip: 1,
+        side,
+        reason: "Trade 1 is locked out during the final 15 seconds.",
+      };
+    }
     if (side) {
       const ask = (side === "yes" ? yesAsk : noAsk) as number;
       const blocked = spreadAllows(side === "yes" ? input.yes : input.no, cfg.maxSpreadCents, 1, side);

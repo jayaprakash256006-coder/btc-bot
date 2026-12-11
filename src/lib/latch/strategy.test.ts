@@ -76,6 +76,36 @@ test("trade 1 is skipped when the spread is wider than the max", () => {
   assert.match(decision.reason, /Spread is 9/);
 });
 
+test("trade 1 locks out in the final 15 seconds while trade 2 still runs", () => {
+  const now = 1_000_000;
+  const blocked = decide({
+    now,
+    endMs: now + 14_000,
+    yes: { bid: 0.98, ask: 0.99 },
+    no: { bid: 0.4, ask: 0.41 },
+    clip1: "idle",
+    clip2: "idle",
+    firstSide: null,
+    firstSpent: null,
+    cfg,
+  });
+  assert.equal(blocked.kind, "skip");
+  if (blocked.kind === "skip") assert.match(blocked.reason, /final 15 seconds/);
+
+  const second = decide({
+    now,
+    endMs: now + 14_000,
+    yes: { bid: 0.9, ask: 0.91 },
+    no: { bid: 0.49, ask: 0.5 },
+    clip1: "done",
+    clip2: "idle",
+    firstSide: "yes",
+    firstSpent: 1,
+    cfg,
+  });
+  assert.equal(second.kind, "buy");
+});
+
 test("trade 2 buys the opposite side once its ask clears the trigger", () => {
   const now = 1_000_000;
   const decision = decide({
