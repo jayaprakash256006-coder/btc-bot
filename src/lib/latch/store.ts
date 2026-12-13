@@ -1,4 +1,9 @@
 import { create } from "zustand";
+import {
+  HISTORY_ARCHIVE_LIMIT,
+  mergeTradeHistory,
+  tradeHistoryCsv,
+} from "./history.ts";
 
 export type FeedState = "connecting" | "live" | "down";
 export type RunMode = "paper" | "live";
@@ -254,6 +259,49 @@ export function readHistory(): TradeFill[] {
   } catch {
     return [];
   }
+}
+
+const ARCHIVE_KEY = "latch-history-archive-v1";
+let archiveCache: TradeFill[] | null = null;
+let archiveSignature = "";
+
+function historySignature(rows: TradeFill[]): string {
+  return rows
+    .map((trade) => `${trade.id}:${trade.mark ?? ""}:${trade.exit ?? ""}:${trade.closed ? 1 : 0}`)
+    .join("|");
+}
+
+export function readArchivedHistory(): TradeFill[] {
+  try {
+    const raw = localStorage.getItem(ARCHIVE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as TradeFill[];
+    return Array.isArray(parsed) ? parsed.slice(0, HISTORY_ARCHIVE_LIMIT) : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistArchive(rows: TradeFill[]) {
+  try {
+    localStorage.setItem(ARCHIVE_KEY, JSON.stringify(rows.slice(0, HISTORY_ARCHIVE_LIMIT)));
+  } catch {
+    /* private mode */
+  }
+}
+
+export function archiveServerHistory(server: TradeFill[], now = Date.now()): TradeFill[] {
+  const signature = historySignature(server);
+  if (archiveCache && signature === archiveSignature) return archiveCache;
+  const merged = mergeTradeHistory(server, readArchivedHistory(), now);
+  archiveCache = merged;
+  archiveSignature = signature;
+  persistArchive(merged);
+  return merged;
+}
+
+export function historyCsv(history: TradeFill[]): string {
+  return tradeHistoryCsv(history);
 }
 
 function persistHistory(rows: TradeFill[]) {

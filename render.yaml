@@ -18,3 +18,5 @@ services:
         value: 0.0.0.0
       - key: VITE_AUTH_ENABLED
         value: "false"
+      - key: LATCH_TRADE_WEBHOOK_URL
+        sync: false

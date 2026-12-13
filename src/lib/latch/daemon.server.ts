@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { SignedOrder } from "@polymarket/client";
 import { MarketStream, type MarketStreamUpdate } from "@/lib/latch/market-stream.server";
 import {
   loadMarket,
@@ -32,6 +33,20 @@ const STALE_MS = 15_000;
 const CYCLE_GRACE_MS = 30_000;
 const ABSOLUTE_MAX_PRICE = 0.99;
 const MAX_TRACES = 24;
+const WEBHOOK_TIMEOUT_MS = 5_000;
+
+function readTradeWebhook(): string {
+  const raw = (process.env.LATCH_TRADE_WEBHOOK_URL ?? "").trim();
+  if (!raw) return "";
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : "";
+  } catch {
+    return "";
+  }
+}
+
+const TRADE_WEBHOOK_URL = readTradeWebhook();
 
 function stamp() {
   return new Date().toISOString();
@@ -97,6 +112,10 @@ type Memory = {
   lastSavedAt: number;
   saveCount: number;
   lastSaveError: string;
+  mirrorSent: number;
+  mirrorFailed: number;
+  mirrorLastAt: number;
+  mirrorLastError: string;
 };
 
 type OrderResponse = {
@@ -111,6 +130,8 @@ type OrderResponse = {
 
 type Secure = {
   placeMarketOrder: (args: Record<string, unknown>) => Promise<OrderResponse>;
+  createMarketOrder: (args: Record<string, unknown>) => Promise<SignedOrder>;
+  postOrder: (order: SignedOrder) => Promise<OrderResponse>;
   cancelOrder: (args: { orderId: string }) => Promise<unknown>;
 };
 
@@ -204,6 +225,10 @@ function mem(): Memory {
     lastSavedAt: 0,
     saveCount: 0,
     lastSaveError: "",
+    mirrorSent: 0,
+    mirrorFailed: 0,
+    mirrorLastAt: 0,
+    mirrorLastError: "",
   };
   return slot.mem;
 }
@@ -469,6 +494,55 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
   ]);
 }
 
+function mirrorText(trade: TradeFill): string {
+  const side = trade.side === "yes" ? "Up / YES" : "Down / NO";
+  return `Latch ${trade.mode} buy · Trade ${trade.clip} · ${side} · $${trade.usd.toFixed(2)} at ${Math.round(trade.ask * 100)}¢ · ${trade.title}`;
+}
+
+async function deliverTradeMirror(body: string) {
+  const m = mem();
+  let lastError = "";
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
+    try {
+      const response = await fetch(TRADE_WEBHOOK_URL, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      m.mirrorSent += 1;
+      m.mirrorLastAt = Date.now();
+      m.mirrorLastError = "";
+      logInfo(`trade mirrored attempt=${attempt}`);
+      return;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      if (attempt < 3) await wait(attempt * 750);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  m.mirrorFailed += 1;
+  m.mirrorLastAt = Date.now();
+  m.mirrorLastError = lastError.slice(0, 200);
+  logError("trade webhook failed", lastError);
+}
+
+function mirrorTrade(trade: TradeFill) {
+  if (!TRADE_WEBHOOK_URL) return;
+  const text = mirrorText(trade);
+  const body = JSON.stringify({
+    content: text,
+    text,
+    event: "latch.trade",
+    trade: { ...trade, atIso: new Date(trade.at).toISOString() },
+  });
+  void deliverTradeMirror(body);
+}
+
 function ensureStream(): MarketStream {
   slot.stream ??= new MarketStream({
     onUpdate: handleStreamUpdate,
@@ -558,6 +632,7 @@ function markHistory() {
 function applyWindow(market: { serverMs: number; window: WindowInfo; clock: ClockInfo }) {
   const m = mem();
   const { window } = market;
+  const changed = window.slug !== m.slug;
   m.serverMs = market.serverMs;
   m.clock = market.clock;
   m.clockCheckedAt = Date.now();
@@ -578,6 +653,40 @@ function applyWindow(market: { serverMs: number; window: WindowInfo; clock: Cloc
   }
   m.tokens = { up: window.up, down: window.down };
   ensureStream().setTokens(window.up, window.down);
+  if (changed) warmExecution();
+}
+
+let executionWarm: Promise<void> | null = null;
+
+function warmExecution() {
+  if (PAPER_ONLY || mem().settings.mode !== "live" || !mem().secret.trim()) return;
+  if (executionWarm) return;
+  executionWarm = (async () => {
+    const m = mem();
+    const tokens = m.tokens;
+    if (!tokens) return;
+    const client = await ensureClient();
+    const { OrderSide, OrderType } = await import("@polymarket/client");
+    const usd = Math.max(0.01, m.settings.stake);
+    const maxPrice = Math.min(ABSOLUTE_MAX_PRICE, m.settings.yesCents / 100, m.settings.noCents / 100);
+    await Promise.allSettled(
+      [tokens.up, tokens.down].map((assetId) =>
+        client.createMarketOrder({
+          assetId,
+          side: OrderSide.BUY,
+          amount: usd.toFixed(2),
+          maxSpend: usd.toFixed(2),
+          maxPrice: maxPrice.toFixed(2),
+          orderType: OrderType.FAK,
+        }),
+      ),
+    );
+    logInfo(`execution caches warmed slug=${m.slug}`);
+  })()
+    .catch((err) => logError("execution warm-up failed", err))
+    .finally(() => {
+      executionWarm = null;
+    });
 }
 
 function scheduleConsider(
@@ -901,25 +1010,23 @@ function rememberBuy(
     m.secondSide = side;
     m.secondUsd = usd;
   }
-  m.history = [
-    {
-      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-      at: Date.now(),
-      slug: m.market.slug,
-      title: m.market.title,
-      endMs: m.market.endMs,
-      clip,
-      side,
-      usd,
-      ask,
-      shares,
-      mode: m.settings.mode,
-      mark,
-      exit: null,
-      closed: false,
-    },
-    ...m.history,
-  ].slice(0, 80);
+  const row: TradeFill = {
+    id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    at: Date.now(),
+    slug: m.market.slug,
+    title: m.market.title,
+    endMs: m.market.endMs,
+    clip,
+    side,
+    usd,
+    ask,
+    shares,
+    mode: m.settings.mode,
+    mark,
+    exit: null,
+    closed: false,
+  };
+  m.history = [row, ...m.history].slice(0, 80);
   logInfo(
     `${m.settings.mode} buy clip=${clip} side=${side} usd=${usd.toFixed(2)} ask=${ask.toFixed(4)} slug=${m.market.slug}`,
   );
@@ -933,6 +1040,7 @@ function rememberBuy(
     `Bought $${usd.toFixed(2)} at ${Math.round(ask * 100)}¢.`,
     latencyMs,
   );
+  mirrorTrade(row);
   void persist();
 }
 
@@ -1010,9 +1118,7 @@ async function liveBuy(
   try {
     const client = await ensureClient();
     const { OrderSide, OrderType } = await import("@polymarket/client");
-    preparedAt = Date.now();
-    submittedAt = Date.now();
-    const response = await client.placeMarketOrder({
+    const signed = await client.createMarketOrder({
       assetId: asset,
       side: OrderSide.BUY,
       amount: usd.toFixed(2),
@@ -1020,6 +1126,9 @@ async function liveBuy(
       maxPrice: Math.min(maxPrice, ABSOLUTE_MAX_PRICE).toFixed(2),
       orderType: OrderType.FAK,
     });
+    preparedAt = Date.now();
+    submittedAt = Date.now();
+    const response = await client.postOrder(signed);
     const ackAt = Date.now();
     if (response.ok && response.status === "live") {
       if (response.orderId) {
@@ -1333,7 +1442,7 @@ export function startDaemon() {
       void tick();
       slot.timer = setInterval(() => void tick(), POLL_MS);
       logInfo(
-        `daemon running (PAPER ONLY, pid ${process.pid}) state=${m.armed ? "active" : "idle"} next=${isoAt(m.nextCycleAt)} persistence=ephemeral-file`,
+        `daemon running (PAPER ONLY, pid ${process.pid}) state=${m.armed ? "active" : "idle"} next=${isoAt(m.nextCycleAt)} persistence=ephemeral-file tradeLog=${TRADE_WEBHOOK_URL ? "durable-webhook" : "off"}`,
       );
     })
     .catch((err) => {
@@ -1389,6 +1498,13 @@ export type LatchHealth = {
     lastSavedAtIso: string | null;
     saveCount: number;
     lastError: string | null;
+    tradeLog: {
+      durable: boolean;
+      sent: number;
+      failed: number;
+      lastAt: number | null;
+      lastError: string | null;
+    };
   };
   engine: {
     running: boolean;
@@ -1479,6 +1595,13 @@ export function health(): LatchHealth {
       lastSavedAtIso: isoAt(m.lastSavedAt),
       saveCount: m.saveCount,
       lastError: m.lastSaveError || null,
+      tradeLog: {
+        durable: Boolean(TRADE_WEBHOOK_URL),
+        sent: m.mirrorSent,
+        failed: m.mirrorFailed,
+        lastAt: m.mirrorLastAt || null,
+        lastError: m.mirrorLastError || null,
+      },
     },
     engine: {
       running,

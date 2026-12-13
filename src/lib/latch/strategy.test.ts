@@ -96,7 +96,7 @@ test("trade 1 locks out in the final 15 seconds while trade 2 still runs", () =>
     now,
     endMs: now + 14_000,
     yes: { bid: 0.9, ask: 0.91 },
-    no: { bid: 0.49, ask: 0.5 },
+    no: { bid: 0.44, ask: 0.45 },
     clip1: "done",
     clip2: "idle",
     firstSide: "yes",
@@ -106,24 +106,58 @@ test("trade 1 locks out in the final 15 seconds while trade 2 still runs", () =>
   assert.equal(second.kind, "buy");
 });
 
-test("trade 2 buys the opposite side once its ask clears the trigger", () => {
+test("trade 2 triggers at its price and takes the best available ask", () => {
   const now = 1_000_000;
-  const decision = decide({
+  for (const ask of [0.45, 0.46, 0.5, 0.9]) {
+    const decision = decide({
+      now,
+      endMs: now + 60_000,
+      yes: { bid: 0.9, ask: 0.91 },
+      no: { bid: 0.1, ask },
+      clip1: "done",
+      clip2: "idle",
+      firstSide: "yes",
+      firstSpent: 1,
+      cfg,
+    });
+    assert.equal(decision.kind, "buy", `ask ${ask} should trigger`);
+    if (decision.kind !== "buy") continue;
+    assert.equal(decision.clip, 2);
+    assert.equal(decision.side, "no");
+    assert.equal(decision.usd, 2);
+    assert.equal(decision.ask, ask);
+    assert.equal(decision.maxPrice, ask);
+  }
+});
+
+test("trade 2 ignores the spread gate and one-sided books", () => {
+  const now = 1_000_000;
+  const wide = decide({
     now,
     endMs: now + 60_000,
     yes: { bid: 0.9, ask: 0.91 },
-    no: { bid: 0.49, ask: 0.5 },
+    no: { bid: 0.04, ask: 0.45 },
     clip1: "done",
     clip2: "idle",
     firstSide: "yes",
     firstSpent: 1,
     cfg,
   });
-  assert.equal(decision.kind, "buy");
-  if (decision.kind !== "buy") return;
-  assert.equal(decision.clip, 2);
-  assert.equal(decision.side, "no");
-  assert.equal(decision.usd, 2);
+  assert.equal(wide.kind, "buy");
+  if (wide.kind === "buy") assert.equal(wide.maxPrice, 0.45);
+
+  const oneSided = decide({
+    now,
+    endMs: now + 60_000,
+    yes: { bid: 0.9, ask: 0.91 },
+    no: { bid: null, ask: 0.45 },
+    clip1: "done",
+    clip2: "idle",
+    firstSide: "yes",
+    firstSpent: 1,
+    cfg,
+  });
+  assert.equal(oneSided.kind, "buy");
 });
 
 test("trade 2 waits below its trigger and outside the window", () => {

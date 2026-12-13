@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ArrowDownRight, ArrowUpRight, Radio } from "lucide-react";
 import { shownCents, spreadCents } from "@/lib/latch/strategy";
-import { fillPnl, queueArm, settingsLocked, useDesk, type LatencyDiagnostics, type RunMode, type Side, type TradeFill, type WalletMode } from "@/lib/latch/store";
+import { archiveServerHistory, fillPnl, historyCsv, queueArm, settingsLocked, useDesk, type LatencyDiagnostics, type RunMode, type Side, type TradeFill, type WalletMode } from "@/lib/latch/store";
 import { forgetKey, getDesk, saveKey } from "@/lib/latch/remote";
 
 type Tab = "desk" | "history";
@@ -25,8 +25,10 @@ export function Desk() {
         const local = useDesk.getState();
         const keep = settingsLocked();
         const keepBook = !snap.market && local.market;
+        const history = archiveServerHistory(snap.history);
         useDesk.setState({
           ...snap,
+          history,
           ...(keepBook
             ? { market: local.market, up: local.up, down: local.down, feed: "live" as const }
             : {}),
@@ -279,7 +281,7 @@ export function Desk() {
                     onChange={(e) => desk.setSettings({ yesCents: clamp(Math.round(Number(e.target.value)), 1, 99) })}
                   />
                 </Field>
-                <Field label="2nd trigger, ¢" hint="Opposite, or higher">
+                <Field label="2nd trigger, ¢" hint="Opposite, best ask">
                   <input
                     className="h-11 w-full rounded-xl border border-line bg-bg px-3 font-mono"
                     inputMode="numeric"
@@ -303,7 +305,7 @@ export function Desk() {
                     onChange={(e) => desk.setSettings({ multiplier: clamp(Number(e.target.value), 0.1, 20) })}
                   />
                 </Field>
-                <Field label="Max spread, ¢" hint="Skip if wider">
+                <Field label="Max spread, ¢" hint="Trade 1 skips if wider">
                   <input
                     className="h-11 w-full rounded-xl border border-line bg-bg px-3 font-mono"
                     inputMode="numeric"
@@ -348,8 +350,10 @@ export function Desk() {
                 Trade 1 spends <span className="font-mono text-fg">${desk.stake.toFixed(2)}</span> on
                 Up or Down, whichever ask prints {desk.yesCents}¢. Trade 2 then spends{" "}
                 <span className="font-mono text-fg">${secondUsd.toFixed(2)}</span> on the other side
-                if that ask is {desk.noCents}¢ or higher. A clip is skipped when its spread is wider than{" "}
-                {desk.maxSpreadCents}¢. Trade 1 sells if its price reaches {desk.stopCents > 0 ? `${desk.stopCents}¢` : "the stop"}
+                at the best available ask once its ask reaches {desk.noCents}¢. Trade 1 is skipped
+                when its spread is wider than {desk.maxSpreadCents}¢; Trade 2 ignores the spread.
+                Trade 1 sells if its price reaches{" "}
+                {desk.stopCents > 0 ? `${desk.stopCents}¢` : "the stop"}
                 {desk.stopCents > 0 ? ", or any price through it." : " (set 0 to leave it off)."}
               </p>
 
@@ -466,7 +470,7 @@ export function Desk() {
               <p className="px-4 py-8 text-sm leading-relaxed text-muted">
                 Nothing fired yet. Arm the desk, then wait for the last {desk.windowSec} seconds.
                 Trade 1 buys the side whose ask is {desk.yesCents}¢. Trade 2 buys the opposite side
-                at {desk.noCents}¢ or higher.
+                at the best available ask once its ask reaches {desk.noCents}¢.
               </p>
             ) : (
               <ol className="divide-y divide-line">
@@ -600,6 +604,7 @@ function History({
   down: { bid: number | null; ask: number | null };
   liveSlug: string | null;
 }) {
+  const [visibleGroups, setVisibleGroups] = useState(12);
   const groups = useMemo(() => {
     const order: string[] = [];
     const bySlug = new Map<string, TradeFill[]>();
@@ -613,18 +618,45 @@ function History({
     }
     return order.map((slug) => ({ slug, rows: bySlug.get(slug) ?? [] }));
   }, [history]);
+  const shown = groups.slice(0, visibleGroups);
 
-  if (groups.length === 0) {
-    return (
-      <section className="mt-6 rounded-2xl border border-line bg-surface px-4 py-10 text-sm leading-relaxed text-muted">
-        No trades yet. After you arm, each window keeps both clips here with the amount and PnL.
-      </section>
-    );
+  function exportCsv() {
+    if (history.length === 0) return;
+    const blob = new Blob([`\uFEFF${historyCsv(history)}`], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `latch-trades-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   }
 
   return (
     <section className="mt-6 flex flex-col gap-3">
-      {groups.map((group) => {
+      <div className="flex flex-wrap items-end justify-between gap-3 rounded-2xl border border-line bg-surface px-4 py-3">
+        <div>
+          <h2 className="text-base font-medium">Trade history</h2>
+          <p className="mt-1 text-xs leading-relaxed text-muted">
+            {history.length} trades. The server keeps the latest 80; this browser archives longer.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={exportCsv}
+          disabled={history.length === 0}
+          className="rounded-full border border-line bg-raised px-3 py-1.5 font-mono text-xs text-fg transition hover:border-lime hover:text-lime disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Export CSV
+        </button>
+      </div>
+      {groups.length === 0 ? (
+        <div className="rounded-2xl border border-line bg-surface px-4 py-10 text-sm leading-relaxed text-muted">
+          No trades yet. After you arm, each window keeps both clips here with the amount and PnL.
+        </div>
+      ) : null}
+      {shown.map((group) => {
         const first = group.rows.find((row) => row.clip === 1) ?? null;
         const second = group.rows.find((row) => row.clip === 2) ?? null;
         const sample = first ?? second;
@@ -653,6 +685,24 @@ function History({
           </article>
         );
       })}
+      {groups.length > visibleGroups ? (
+        <div className="flex flex-wrap justify-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => setVisibleGroups((count) => count + 12)}
+            className="rounded-full border border-line bg-surface px-4 py-2 font-mono text-xs text-fg transition hover:border-lime hover:text-lime"
+          >
+            Show 12 older
+          </button>
+          <button
+            type="button"
+            onClick={() => setVisibleGroups(groups.length)}
+            className="rounded-full border border-line bg-surface px-4 py-2 font-mono text-xs text-muted transition hover:border-lime hover:text-lime"
+          >
+            Show all
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -701,8 +751,8 @@ function sideNote(
   opposite: Side | null,
 ) {
   if (first) return `Ask is the 1st price, ${firstCents}¢`;
-  if (second) return `Opposite side is at or above ${secondCents}¢`;
-  if (opposite === side) return `2nd buy at ${secondCents}¢ or higher`;
+  if (second) return `Opposite ask reached ${secondCents}¢ · best price`;
+  if (opposite === side) return `2nd buy when the ask hits ${secondCents}¢`;
   return `1st buy if the ask is ${firstCents}¢`;
 }
 

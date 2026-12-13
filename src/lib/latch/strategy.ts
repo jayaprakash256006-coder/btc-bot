@@ -75,15 +75,15 @@ export function shouldStop(book: BookSide, stopCents: number): number | null {
   return book.bid ?? book.ask;
 }
 
-function spreadAllows(book: BookSide, maxSpreadCents: number, clip: 1 | 2, side: Side): Decision | null {
+function spreadAllows(book: BookSide, maxSpreadCents: number, side: Side): Decision | null {
   const spread = spreadCents(book);
   if (spread == null) {
-    return { kind: "skip", clip, side, reason: "No two-sided book, so the spread is unknown." };
+    return { kind: "skip", clip: 1, side, reason: "No two-sided book, so the spread is unknown." };
   }
   if (spread > maxSpreadCents) {
     return {
       kind: "skip",
-      clip,
+      clip: 1,
       side,
       reason: `Spread is ${spread}¢, wider than ${maxSpreadCents}¢.`,
     };
@@ -94,8 +94,9 @@ function spreadAllows(book: BookSide, maxSpreadCents: number, clip: 1 | 2, side:
 /**
  * Trade 1 watches Up and Down. The side whose ask prints the configured cent
  * is bought for the amount you set, but only when that side's spread is within
- * the max. Trade 2 watches only the other side, and buys when its ask is at
- * the trigger or higher, with the same spread rule.
+ * the max. Trade 2 watches only the other side and triggers once its ask
+ * reaches the configured price. It ignores the spread and takes the best ask
+ * available at that moment, so a wide book does not block the second trade.
  */
 export function decide(input: {
   now: number;
@@ -125,7 +126,7 @@ export function decide(input: {
     }
     if (side) {
       const ask = (side === "yes" ? yesAsk : noAsk) as number;
-      const blocked = spreadAllows(side === "yes" ? input.yes : input.no, cfg.maxSpreadCents, 1, side);
+      const blocked = spreadAllows(side === "yes" ? input.yes : input.no, cfg.maxSpreadCents, side);
       if (blocked) return blocked;
       const usd = roundUsd(cfg.stake);
       if (!(usd > 0)) return { kind: "skip", clip: 1, side, reason: "Amount is zero." };
@@ -145,8 +146,6 @@ export function decide(input: {
     const ask = side === "yes" ? input.yes.ask : input.no.ask;
     const cents = shownCents(ask);
     if (ask != null && cents != null && cents >= Math.round(cfg.secondCents)) {
-      const blocked = spreadAllows(side === "yes" ? input.yes : input.no, cfg.maxSpreadCents, 2, side);
-      if (blocked) return blocked;
       const base = input.firstSpent != null && input.firstSpent > 0 ? input.firstSpent : cfg.stake;
       const usd = roundUsd(base * cfg.multiplier);
       if (!(usd > 0)) return { kind: "skip", clip: 2, side, reason: "Amount is zero." };
@@ -154,7 +153,7 @@ export function decide(input: {
         kind: "buy",
         clip: 2,
         side,
-        maxPrice: CAP,
+        maxPrice: Math.min(CAP, ask),
         usd,
         ask,
       };
