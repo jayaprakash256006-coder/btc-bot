@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SignedOrder } from "@polymarket/client";
+import { legsFromHistory } from "@/lib/latch/history";
 import { MarketStream, type MarketStreamUpdate } from "@/lib/latch/market-stream.server";
 import {
   loadMarket,
@@ -9,7 +10,14 @@ import {
   type WindowInfo,
 } from "@/lib/latch/polymarket";
 import { isoAt, nextCycleBoundary, STRATEGY_CYCLE_MS } from "@/lib/latch/schedule";
-import { decide, shouldStop, type LegPhase, type Side } from "@/lib/latch/strategy";
+import {
+  decide,
+  opposite,
+  shownCents,
+  shouldStop,
+  type LegPhase,
+  type Side,
+} from "@/lib/latch/strategy";
 import {
   defaultDiagnostics,
   defaultSettings,
@@ -34,6 +42,10 @@ const CYCLE_GRACE_MS = 30_000;
 const ABSOLUTE_MAX_PRICE = 0.99;
 const MAX_TRACES = 24;
 const WEBHOOK_TIMEOUT_MS = 5_000;
+const QUOTE_MAX_AGE_MS = 4_000;
+const REST_REFRESH_MS = 1_000;
+const PERIODIC_EVAL_MS = 1_000;
+const REST_SKIP_TOLERANCE_MS = 2_000;
 
 function readTradeWebhook(): string {
   const raw = (process.env.LATCH_TRADE_WEBHOOK_URL ?? "").trim();
@@ -68,6 +80,7 @@ type Memory = {
   market: MarketView | null;
   up: Quote;
   down: Quote;
+  quoteAt: { yes: number; no: number };
   serverMs: number;
   clock: ClockInfo;
   clockCheckedAt: number;
@@ -82,6 +95,7 @@ type Memory = {
   secondSide: Side | null;
   firstUsd: number | null;
   secondUsd: number | null;
+  secondPeak: number;
   attempts: { 1: number; 2: number };
   skipNoted: { 1: string; 2: string };
   history: TradeFill[];
@@ -100,6 +114,9 @@ type Memory = {
   nextCycleAt: number;
   feedSource: FeedSource;
   lastMarketPollAt: number;
+  lastQuotePollAt: number;
+  lastRestQuoteAt: number;
+  lastPeriodicConsiderAt: number;
   latencies: LatencyTrace[];
   latencyCount: number;
   lastErrorMessage: string;
@@ -181,6 +198,7 @@ function mem(): Memory {
     market: null,
     up: { bid: null, ask: null },
     down: { bid: null, ask: null },
+    quoteAt: { yes: 0, no: 0 },
     serverMs: Date.now(),
     clock: { offsetMs: 0, syncedAt: null, ageMs: null, source: "local" },
     clockCheckedAt: 0,
@@ -195,6 +213,7 @@ function mem(): Memory {
     secondSide: null,
     firstUsd: null,
     secondUsd: null,
+    secondPeak: 0,
     attempts: { 1: 0, 2: 0 },
     skipNoted: { 1: "", 2: "" },
     history: [],
@@ -213,6 +232,9 @@ function mem(): Memory {
     nextCycleAt: 0,
     feedSource: "none",
     lastMarketPollAt: 0,
+    lastQuotePollAt: 0,
+    lastRestQuoteAt: 0,
+    lastPeriodicConsiderAt: 0,
     latencies: [],
     latencyCount: 0,
     lastErrorMessage: "",
@@ -454,6 +476,40 @@ function tape(tone: TapeItem["tone"], title: string, detail: string, ms?: number
 function resetWindow(nextSlug: string, title: string, endMs: number) {
   const m = mem();
   const previous = m.slug;
+  if (previous && m.clip1 === "done") {
+    const rows = m.history.filter((trade) => trade.slug === previous);
+    const first = rows.find((trade) => trade.clip === 1) ?? null;
+    const second = rows.find((trade) => trade.clip === 2) ?? null;
+    if (first && !second) {
+      const need = m.settings.noCents;
+      if (m.secondPeak >= need) {
+        tape(
+          "warn",
+          "Trade 2 missed",
+          `The desk saw the opposite ask at ${m.secondPeak}¢ (trigger ${need}¢) but no second fill was recorded.`,
+        );
+        logError(
+          `trade 2 missed slug=${previous} peak=${m.secondPeak} trigger=${need} feedSource=${m.feedSource}`,
+        );
+      } else if (m.stopped) {
+        tape(
+          "muted",
+          "Trade 2 not taken",
+          m.secondPeak > 0
+            ? `Trade 1 was stopped out; the opposite ask peaked at ${m.secondPeak}¢ (trigger ${need}¢).`
+            : `Trade 1 was stopped out; the opposite ask never reached ${need}¢.`,
+        );
+      } else if (m.secondPeak > 0) {
+        tape(
+          "muted",
+          "Trade 2 not taken",
+          `The desk saw the opposite ask peak at ${m.secondPeak}¢; the trigger is ${need}¢.`,
+        );
+      } else {
+        tape("muted", "Trade 2 not taken", "No second fill was recorded for this window.");
+      }
+    }
+  }
   m.slug = nextSlug;
   m.lastCycleAt = Date.now();
   m.nextCycleAt = endMs > m.lastCycleAt ? endMs : nextCycleBoundary(m.lastCycleAt);
@@ -463,6 +519,8 @@ function resetWindow(nextSlug: string, title: string, endMs: number) {
   m.secondSide = null;
   m.firstUsd = null;
   m.secondUsd = null;
+  m.secondPeak = 0;
+  m.lastPeriodicConsiderAt = 0;
   m.attempts = { 1: 0, 2: 0 };
   m.skipNoted = { 1: "", 2: "" };
   m.stopped = false;
@@ -470,6 +528,7 @@ function resetWindow(nextSlug: string, title: string, endMs: number) {
   m.window = null;
   m.up = { bid: null, ask: null };
   m.down = { bid: null, ask: null };
+  m.quoteAt = { yes: 0, no: 0 };
   if (previous) {
     m.history = m.history.map((trade) =>
       trade.slug === previous ? { ...trade, closed: true } : trade,
@@ -479,6 +538,7 @@ function resetWindow(nextSlug: string, title: string, endMs: number) {
   logInfo(
     `strategy cycle start slug=${nextSlug} armed=${m.armed} paperOnly=${PAPER_ONLY} next=${isoAt(m.nextCycleAt)}`,
   );
+  void persist();
 }
 
 function wait(ms: number) {
@@ -554,6 +614,18 @@ function ensureStream(): MarketStream {
   return slot.stream;
 }
 
+function noteSecondPeak() {
+  const m = mem();
+  if (m.clip1 !== "done" || !m.firstSide || m.clip2 !== "idle") return;
+  const side = opposite(m.firstSide);
+  const ask = side === "yes" ? m.up.ask : m.down.ask;
+  const cents = shownCents(ask);
+  if (cents == null) return;
+  if (cents > m.secondPeak) {
+    m.secondPeak = cents;
+  }
+}
+
 function handleStreamUpdate(update: MarketStreamUpdate) {
   const m = mem();
   m.lastTickMs = Math.max(m.lastTickMs, update.receivedAt);
@@ -572,8 +644,22 @@ function handleStreamUpdate(update: MarketStreamUpdate) {
   }
   m.serverMs = serverNow();
   if (update.ready) {
-    if (update.side === "yes") m.up = update.quote;
-    else m.down = update.quote;
+    const localEventAt =
+      update.exchangeTs != null && m.streamClockOffset != null
+        ? update.exchangeTs - m.streamClockOffset
+        : update.receivedAt;
+    const olderThanRestSnapshot =
+      m.lastRestQuoteAt > 0 && localEventAt + REST_SKIP_TOLERANCE_MS < m.lastRestQuoteAt;
+    if (!olderThanRestSnapshot) {
+      if (update.side === "yes") {
+        m.up = update.quote;
+        m.quoteAt.yes = update.receivedAt;
+      } else {
+        m.down = update.quote;
+        m.quoteAt.no = update.receivedAt;
+      }
+      noteSecondPeak();
+    }
   }
   m.feed = "live";
   m.feedSource = "ws";
@@ -732,32 +818,59 @@ async function tick() {
     }
 
     const fresh = slot.stream?.isFresh() ?? false;
+    const nowSrv = serverNow();
+    const windowEnd = m.market?.endMs ?? 0;
+    const inWindow = Boolean(
+      m.armed &&
+        m.market &&
+        nowSrv >= windowEnd - m.settings.windowSec * 1000 &&
+        nowSrv < windowEnd,
+    );
     if (fresh) {
       const health = slot.stream?.health();
       if (health?.lastMessageAt) m.lastTickMs = Math.max(m.lastTickMs, health.lastMessageAt);
       m.feed = "live";
       m.feedSource = "ws";
-      m.serverMs = serverNow();
+      m.serverMs = nowSrv;
       m.misses = 0;
       clearFeedFailure();
-      return;
+      if (!inWindow) return;
+      const quoteStale =
+        startedAt - m.quoteAt.yes > QUOTE_MAX_AGE_MS ||
+        startedAt - m.quoteAt.no > QUOTE_MAX_AGE_MS;
+      if (!quoteStale) {
+        if (startedAt - m.lastPeriodicConsiderAt >= PERIODIC_EVAL_MS) {
+          m.lastPeriodicConsiderAt = startedAt;
+          markHistory();
+          scheduleConsider(health?.lastEventAt ?? startedAt, null, "ws");
+        }
+        return;
+      }
+      // Heartbeats keep the socket "fresh" even when the book stopped
+      // printing, so refresh through REST whenever a side goes quiet.
+      if (startedAt - m.lastQuotePollAt < REST_REFRESH_MS) return;
     }
 
     if (!m.window) throw new Error("Could not load the Bitcoin window.");
+    const pollStartedAt = Date.now();
+    m.lastQuotePollAt = pollStartedAt;
     const quotes = await withTimeout(
       loadQuotes(m.window),
       5_000,
       "Market order books timed out.",
     );
+    m.lastRestQuoteAt = pollStartedAt;
     const receivedAt = Date.now();
     m.up = quotes.up;
     m.down = quotes.down;
+    m.quoteAt = { yes: receivedAt, no: receivedAt };
     m.lastTickMs = receivedAt;
     m.feed = "live";
     m.feedSource = "rest";
     m.serverMs = serverNow();
     m.misses = 0;
     clearFeedFailure();
+    noteSecondPeak();
     markHistory();
     scheduleConsider(receivedAt, null, "rest");
   } catch (err) {
@@ -1358,6 +1471,9 @@ async function restore() {
   m.clientKey = "";
   m.tokens = null;
   m.window = null;
+  m.up = { bid: null, ask: null };
+  m.down = { bid: null, ask: null };
+  m.quoteAt = { yes: 0, no: 0 };
   m.feed = "connecting";
   m.feedSource = "none";
   m.latencies = [];
@@ -1366,22 +1482,68 @@ async function restore() {
   m.consecutiveFailures = 0;
   m.lastErrorMessage = "";
   m.lastErrorAt = 0;
+  m.secondPeak = 0;
+  m.lastQuotePollAt = 0;
+  m.lastRestQuoteAt = 0;
+  m.lastPeriodicConsiderAt = 0;
   if (loaded) {
-    m.clip1 = "idle";
-    m.clip2 = "idle";
-    m.firstSide = null;
-    m.secondSide = null;
-    m.firstUsd = null;
-    m.secondUsd = null;
-    m.stopped = false;
-    m.history = m.history.map((trade) => ({ ...trade, closed: true }));
-    tape(
-      "muted",
-      "Paper state restored",
-      "Restart reset open paper legs; history was closed at its last mark.",
-    );
+    const now = Date.now();
+    const liveSlug = m.market && m.market.endMs > now ? m.market.slug : "";
+    if (liveSlug) {
+      // A restart inside a live window must keep the first leg, or Trade 2
+      // can never fire for that window. Rebuild it from the saved fills.
+      const legs = legsFromHistory(m.history, liveSlug);
+      if (legs.clip1 === "done") {
+        m.clip1 = "done";
+        m.firstSide = legs.firstSide;
+        m.firstUsd = legs.firstUsd;
+        m.stopped = m.stopped || legs.stopped;
+      }
+      if (legs.clip2 === "done") {
+        m.clip2 = "done";
+        m.secondSide = legs.secondSide;
+        m.secondUsd = legs.secondUsd;
+      }
+      if (m.clip1 !== "done") {
+        if (m.clip1 !== "blocked") m.clip1 = "idle";
+        m.firstSide = null;
+        m.firstUsd = null;
+      }
+      if (m.clip2 !== "done") {
+        if (m.clip2 !== "blocked") m.clip2 = "idle";
+        m.secondSide = null;
+        m.secondUsd = null;
+      }
+      m.history = m.history.map((trade) => ({
+        ...trade,
+        closed: trade.closed || trade.endMs <= now,
+      }));
+      tape(
+        "muted",
+        "Paper state restored",
+        m.clip1 === "done"
+          ? m.clip2 === "done"
+            ? "Restart kept both paper legs for the live window."
+            : "Restart kept Trade 1 and left Trade 2 armed for the live window."
+          : "Restart restored the server state; the live window has no paper legs yet.",
+      );
+    } else {
+      m.clip1 = "idle";
+      m.clip2 = "idle";
+      m.firstSide = null;
+      m.secondSide = null;
+      m.firstUsd = null;
+      m.secondUsd = null;
+      m.stopped = false;
+      m.history = m.history.map((trade) => ({ ...trade, closed: true }));
+      tape(
+        "muted",
+        "Paper state restored",
+        "Restart reset open paper legs; history was closed at its last mark.",
+      );
+    }
     logInfo(
-      `state restored history=${m.history.length} armed=${m.armed} previousShutdown=${m.lastShutdownReason || "unknown"} at=${isoAt(m.lastShutdownAt) ?? "unknown"}`,
+      `state restored history=${m.history.length} armed=${m.armed} clip1=${m.clip1} clip2=${m.clip2} firstSide=${m.firstSide ?? "-"} window=${liveSlug || "none"} previousShutdown=${m.lastShutdownReason || "unknown"} at=${isoAt(m.lastShutdownAt) ?? "unknown"}`,
     );
   } else {
     logInfo("state initialized with defaults (paper only, armed)");

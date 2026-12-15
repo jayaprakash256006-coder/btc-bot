@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeTradeHistory, tradeHistoryCsv } from "./history.ts";
+import { legsFromHistory, mergeTradeHistory, tradeHistoryCsv } from "./history.ts";
 import type { TradeFill } from "./store.ts";
 
 function trade(patch: Partial<TradeFill> = {}): TradeFill {
@@ -22,6 +22,44 @@ function trade(patch: Partial<TradeFill> = {}): TradeFill {
     ...patch,
   };
 }
+
+test("legs from history rebuild both fills for a live window", () => {
+  const history = [
+    trade({ id: "two", clip: 2, side: "no", usd: 2, at: 2_000 }),
+    trade({ id: "one", clip: 1, side: "yes", usd: 1, at: 1_000 }),
+  ];
+  assert.deepEqual(legsFromHistory(history, "btc-updown-5m-1000"), {
+    clip1: "done",
+    clip2: "done",
+    firstSide: "yes",
+    secondSide: "no",
+    firstUsd: 1,
+    secondUsd: 2,
+    stopped: false,
+  });
+});
+
+test("legs from history keep Trade 2 armed after a mid-window restart", () => {
+  const history = [trade({ id: "one", clip: 1, side: "no", usd: 1, at: 1_000 })];
+  const legs = legsFromHistory(history, "btc-updown-5m-1000");
+  assert.equal(legs.clip1, "done");
+  assert.equal(legs.clip2, null);
+  assert.equal(legs.firstSide, "no");
+  assert.equal(legs.secondSide, null);
+  assert.equal(legs.firstUsd, 1);
+  assert.equal(legs.stopped, false);
+});
+
+test("legs from history ignore other windows and read a stop exit", () => {
+  const history = [
+    trade({ id: "other", slug: "btc-updown-5m-2000", clip: 1 }),
+    trade({ id: "one", clip: 1, side: "yes", exit: 0.2 }),
+  ];
+  const legs = legsFromHistory(history, "btc-updown-5m-1000");
+  assert.equal(legs.clip1, "done");
+  assert.equal(legs.firstSide, "yes");
+  assert.equal(legs.stopped, true);
+});
 
 test("merge keeps the server copy for the same trade and sorts newest first", () => {
   const archived = [
